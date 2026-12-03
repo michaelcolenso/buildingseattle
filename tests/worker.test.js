@@ -1507,9 +1507,18 @@ test("social, OG and app-icon PNGs are static assets with immutable caching", as
   assert.equal(response.status, 404);
 });
 
-test("robots policy disallows AI training and web manifest describes the app", async () => {
+test("robots policy disallows AI training, /api/, and scrapers, and web manifest describes the app", async () => {
   const robots = await worker.fetch(new Request("http://example.com/robots.txt"), createEnv(), createCtx());
-  assert.match(await robots.text(), /ai-train=no/);
+  const robotsText = await robots.text();
+  assert.match(robotsText, /ai-train=no/);
+  assert.match(robotsText, /^Disallow: \/api\/$/m);
+  assert.match(robotsText, /^User-agent: ShapBot\nDisallow: \/$/m);
+  assert.match(robotsText, /^User-agent: ClaudeBot\nDisallow: \/$/m);
+  assert.doesNotMatch(robotsText, /^User-agent: Googlebot/m);
+  const wildcardBlock = robotsText.split(/\n\n/)[0];
+  assert.doesNotMatch(wildcardBlock, /^Disallow: \/$/m);
+  const { robotsTxtProblems } = await import("../scripts/check_seo_health.mjs");
+  assert.deepEqual(robotsTxtProblems(robotsText, "https://buildingseattle.com"), []);
 
   const manifest = await worker.fetch(new Request("http://example.com/site.webmanifest"), createEnv(), createCtx());
   assert.equal(manifest.headers.get("Content-Type"), "application/manifest+json; charset=utf-8");

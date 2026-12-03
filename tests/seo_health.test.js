@@ -156,10 +156,18 @@ test("xmlEntries and unstableLastmods compare lastmod across two sitemap fetches
   assert.deepEqual(unstableLastmods(before, "<urlset><url><loc>https://b.com/new</loc><lastmod>x</lastmod></url></urlset>"), []);
 });
 
-test("robotsTxtProblems requires the sitemap line and rejects a site-wide disallow", () => {
+test("robotsTxtProblems requires the sitemap line and rejects a site-wide disallow for search engines", () => {
   const base = "https://buildingseattle.com";
   assert.deepEqual(robotsTxtProblems("User-agent: *\nDisallow: /admin\nSitemap: https://buildingseattle.com/sitemap.xml\n", base), []);
   assert.deepEqual(robotsTxtProblems("User-agent: *\nDisallow: /\n", base), ["Missing Sitemap line", "Disallow: / blocks the site"]);
+  assert.deepEqual(
+    robotsTxtProblems("User-agent: *\nDisallow: /api/\n\nUser-agent: ShapBot\nDisallow: /\n\nSitemap: https://buildingseattle.com/sitemap.xml\n", base),
+    [],
+  );
+  assert.deepEqual(
+    robotsTxtProblems("User-agent: Googlebot\nDisallow: /\nSitemap: https://buildingseattle.com/sitemap.xml\n", base),
+    ["Disallow: / blocks the site"],
+  );
 });
 
 test("contractor URLs accept LocalBusiness, Organization or Person; entity paths are recognized", () => {

@@ -10360,15 +10360,36 @@ function renderLlmsTxt() {
   });
 }
 
+const BLOCKED_SCRAPER_BOTS = [
+  "ClaudeBot",
+  "GPTBot",
+  "ShapBot",
+  "SemrushBot",
+  "AhrefsBot",
+  "AhrefsSiteAudit",
+  "MJ12bot",
+  "Baiduspider",
+  "YandexBot",
+  "Bytespider",
+  "DotBot",
+  "PetalBot",
+];
+
 function renderRobotsTxt() {
+  const scraperBlocks = BLOCKED_SCRAPER_BOTS
+    .map((ua) => `User-agent: ${ua}\nDisallow: /`)
+    .join("\n\n");
   const body = `User-agent: *
 Content-Signal: search=yes, ai-train=no, ai-input=yes
 Allow: /
 Disallow: /admin
+Disallow: /api/
 Disallow: /api/admin/
 Disallow: /ingest/
 Disallow: /leads
 Disallow: /alerts/
+
+${scraperBlocks}
 
 Sitemap: ${BASE_URL}/sitemap.xml
 `;

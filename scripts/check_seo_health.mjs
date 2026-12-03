@@ -113,13 +113,38 @@ export function isEntityPath(pathname) {
   return ENTITY_PATH_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 }
 
-// robots.txt must advertise the sitemap and must not block the whole site.
+// robots.txt must advertise the sitemap and must not block search engines site-wide.
 export function robotsTxtProblems(text, baseUrl) {
   const problems = [];
-  const lines = String(text).split(/\r?\n/).map((line) => line.trim());
+  const lines = String(text).split(/\r?\n/).map((line) => line.replace(/#.*$/, "").trim());
   const sitemapLine = `sitemap: ${new URL("/sitemap.xml", baseUrl).href}`.toLowerCase();
   if (!lines.some((line) => line.toLowerCase() === sitemapLine)) problems.push("Missing Sitemap line");
-  if (lines.some((line) => /^disallow:\s*\/\s*$/i.test(line))) problems.push("Disallow: / blocks the site");
+
+  const PROTECTED_AGENTS = new Set(["*", "googlebot", "bingbot"]);
+  let agents = [];
+  let seenDirective = false;
+  let siteBlocked = false;
+  for (const line of lines) {
+    if (!line) {
+      agents = [];
+      seenDirective = false;
+      continue;
+    }
+    const uaMatch = line.match(/^user-agent:\s*(.+)$/i);
+    if (uaMatch) {
+      if (seenDirective) {
+        agents = [];
+        seenDirective = false;
+      }
+      agents.push(uaMatch[1].trim().toLowerCase());
+      continue;
+    }
+    seenDirective = true;
+    if (/^disallow:\s*\/\s*$/i.test(line) && agents.some((ua) => PROTECTED_AGENTS.has(ua))) {
+      siteBlocked = true;
+    }
+  }
+  if (siteBlocked) problems.push("Disallow: / blocks the site");
   return problems;
 }
 
