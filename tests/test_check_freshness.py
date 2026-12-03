@@ -78,3 +78,35 @@ def test_degraded_feed_run_fails_unless_allowed():
     assert lines[-1].startswith("warn")
     stats["last_feed_status"] = "success"
     assert freshness.evaluate(stats, NOW)[0]
+
+
+def _degraded_stats():
+    # Fresh relative to the real clock, since main() reads datetime.now().
+    now = dt.datetime.now(dt.timezone.utc)
+    return {"latest_record_date": now.date().isoformat(),
+            "last_ingest_at": (now - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "last_feed_status": "degraded"}
+
+
+def _run_main(monkeypatch, capsys, argv, env_value):
+    monkeypatch.setattr(freshness, "fetch_stats", lambda base: _degraded_stats())
+    if env_value is None:
+        monkeypatch.delenv("FRESHNESS_ALLOW_DEGRADED", raising=False)
+    else:
+        monkeypatch.setenv("FRESHNESS_ALLOW_DEGRADED", env_value)
+    code = freshness.main(argv)
+    return code, capsys.readouterr().out
+
+
+def test_main_warns_on_degraded_by_default(monkeypatch, capsys):
+    code, out = _run_main(monkeypatch, capsys, [], None)
+    assert code == 0, out
+    assert "warn base-feed run: degraded" in out
+
+
+def test_main_fails_on_degraded_when_asked(monkeypatch, capsys):
+    code, out = _run_main(monkeypatch, capsys, [], "0")
+    assert code == 1, out
+    assert "FAIL base-feed run: degraded" in out
+    code, out = _run_main(monkeypatch, capsys, ["--fail-on-degraded"], None)
+    assert code == 1, out

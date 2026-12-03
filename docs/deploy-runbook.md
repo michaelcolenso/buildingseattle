@@ -137,6 +137,9 @@ The database is `buildingseattle`. Run commands from a checkout of
 ## After merge
 
 15. **Turn off workers.dev once enrichment works on the apex. [reversible]**
+    Done 2026-12-03: a hand-run enrich-daily posted 25/25 to the apex, and
+    `wrangler.toml` now sets `workers_dev = false`. The notes below are kept for
+    a rollback.
     `wrangler.toml` sets `preview_urls = false`; `workers_dev` is left on because
     the apex bot rule has blocked GitHub runners with error 1010. After the merge,
     run enrich-daily by hand (workflow_dispatch). If it is green, add
@@ -162,9 +165,10 @@ The database is `buildingseattle`. Run commands from a checkout of
     - The `scheduled` row has `cursor` set and `status = 'success'`.
     - `status = 'degraded'` means the run saw a full dataset replace (step 5).
       New permits still land through the newest-first pages, but the
-      incremental cursor is not advanced. `scripts/check_freshness.py` fails on
-      a degraded run and opens one issue. Once you have confirmed that SDCI
-      does daily replaces, set `FRESHNESS_ALLOW_DEGRADED=1` for that workflow.
+      incremental cursor is not advanced. SDCI does republish the whole feed
+      (one shared `:updated_at` on every row on 2026-11-27 and 2026-12-02), so
+      `scripts/check_freshness.py` only warns on a degraded run. Set
+      `FRESHNESS_ALLOW_DEGRADED=0` to make it fail again.
     - Check cron CPU time in Workers metrics (N3).
     - The next day, the homepage's last-updated date should be current.
 
