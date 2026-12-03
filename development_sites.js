@@ -79,6 +79,13 @@ export function validateSiteBatch(payload) {
       !payload.requested_ids.length || payload.requested_ids.length > MAX_BATCH || !Array.isArray(payload.sites)) {
     throw new Error(`Expected a complete batch of 1-${MAX_BATCH} requested IDs and a sites array`);
   }
+  if (payload.log_run !== undefined && typeof payload.log_run !== "boolean") {
+    throw new Error("Invalid log_run flag");
+  }
+  if (payload.run_records_updated !== undefined && payload.run_records_updated !== null &&
+      (!Number.isSafeInteger(payload.run_records_updated) || payload.run_records_updated < 0)) {
+    throw new Error("Invalid run_records_updated");
+  }
   const ids = payload.requested_ids.map(normalizeSiteId);
   if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw new Error("Invalid or duplicate requested IDs");
   const fetchedAt = isoTimestamp(payload.fetched_at);
@@ -93,7 +100,11 @@ export function validateSiteBatch(payload) {
     if (site.geometry !== null && !validBoundary(site.geometry)) throw new Error("Invalid site boundary");
     return { ...site, site_id: id, source_updated_at: isoTimestamp(site.source_updated_at, true) };
   });
-  return { ids, sites, fetchedAt, missing: ids.filter(id => !seen.has(id)) };
+  return {
+    ids, sites, fetchedAt, missing: ids.filter(id => !seen.has(id)),
+    logRun: payload.log_run ?? true,
+    runRecordsUpdated: payload.run_records_updated ?? null,
+  };
 }
 
 function json(body, status = 200) {
@@ -111,7 +122,7 @@ export async function ingestDevelopmentSites(request, env) {
   } catch (error) {
     return json({ error: error.message }, 400);
   }
-  const { ids, sites, missing, fetchedAt } = batch;
+  const { ids, sites, missing, fetchedAt, logRun, runRecordsUpdated } = batch;
   const start = new Date().toISOString();
   const statements = sites.map(site => env.DB.prepare(`
     INSERT INTO development_sites (site_id, status, lot_sqft, boundary_geojson, source_updated_at, fetched_at)
@@ -125,11 +136,13 @@ export async function ingestDevelopmentSites(request, env) {
     statements.push(env.DB.prepare(`DELETE FROM development_sites WHERE site_id IN (${missing.map(() => "?").join(",")}) AND fetched_at <= ?`)
       .bind(...missing, fetchedAt));
   }
-  // Logging and reconciliation commit together. A failed batch leaves both unchanged.
-  statements.push(env.DB.prepare(`INSERT INTO ingest_logs
-    (run_type, source, status, records_updated, start_time, end_time)
-    VALUES ('development_sites', ?, 'success', ?, ?, ?)`)
-    .bind(DEVELOPMENT_SITE_SOURCE, sites.length, start, new Date().toISOString()));
+  if (logRun !== false) {
+    // Logging and reconciliation commit together. A failed batch leaves both unchanged.
+    statements.push(env.DB.prepare(`INSERT INTO ingest_logs
+      (run_type, source, status, records_updated, start_time, end_time)
+      VALUES ('development_sites', ?, 'success', ?, ?, ?)`)
+      .bind(DEVELOPMENT_SITE_SOURCE, runRecordsUpdated ?? sites.length, start, new Date().toISOString()));
+  }
   try {
     await env.DB.batch(statements);
     return json({ processed: ids.length, matched: sites.length, unmatched: missing.length });
@@ -174,7 +187,9 @@ export function renderSiteOutline(geometry, siteId) {
 }
 
 export function renderDevelopmentSiteCard(permit) {
-  if (!permit.development_site_id) return `<div class="bs-card"><div class="card-label">Development site</div><p style="margin-top:0.75rem;color:var(--text-muted)">Development-site information unavailable.</p></div>`;
+  // No matched development site: render nothing rather than an empty card
+  // that only says the information is unavailable (audit E21).
+  if (!permit.development_site_id) return "";
   let geometry = null;
   try { geometry = JSON.parse(permit.development_site_boundary || "null"); } catch { /* Omit an unusable outline. */ }
   const date = value => value ? escape(new Date(value).toLocaleDateString("en-US", { timeZone: "America/Los_Angeles", year: "numeric", month: "short", day: "numeric" })) : "Not supplied";

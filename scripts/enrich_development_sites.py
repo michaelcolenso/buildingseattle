@@ -213,8 +213,16 @@ def publication_batches(snapshots):
 
 
 async def publish_snapshot(client, worker_url, token, snapshots):
+    batches = list(publication_batches(snapshots))
+    total_matched = sum(len(batch["sites"]) for batch in batches)
     published = 0
-    for payload in publication_batches(snapshots):
+    for idx, batch in enumerate(batches):
+        is_last = idx == len(batches) - 1
+        payload = (
+            {**batch, "log_run": True, "run_records_updated": total_matched}
+            if is_last
+            else {**batch, "log_run": False}
+        )
         try:
             result = await request_json(client, "POST", worker_url.rstrip("/") + "/ingest/development-sites/batch",
                                         json=payload, headers={"X-Ingest-Token": token})
