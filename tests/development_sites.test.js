@@ -199,3 +199,26 @@ test("public rollout gate keeps enrichment hidden while the authenticated backfi
     assert.equal(response.results.filter(p => p.development_site_id).length, 2);
   } finally { db.close(); }
 });
+
+test("log_run controls per-batch ingest_logs writes and run_records_updated overrides the logged count", async () => {
+  const { db, ingest } = fixture();
+  try {
+    assert.equal((await ingest({ ...payload(["DV0025961"], [site()]), log_run: "nope" })).status, 400);
+    assert.equal((await ingest({ ...payload(["DV0025961"], [site()]), run_records_updated: -1 })).status, 400);
+
+    assert.equal((await ingest({ ...payload(["DV0025961"], [site()]), log_run: false })).status, 200);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM development_sites").get().n, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ingest_logs").get().n, 0);
+
+    assert.equal((await ingest({ ...payload(["DV0025962"], [site("DV0025962")]), log_run: true, run_records_updated: 120 })).status, 200);
+    const rows = db.prepare("SELECT run_type, records_updated FROM ingest_logs").all();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].run_type, "development_sites");
+    assert.equal(rows[0].records_updated, 120);
+
+    // Omitting log_run preserves default logging of sites.length.
+    assert.equal((await ingest(payload(["DV0025963"], [site("DV0025963")]))).status, 200);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ingest_logs").get().n, 2);
+    assert.equal(db.prepare("SELECT records_updated FROM ingest_logs ORDER BY id DESC LIMIT 1").get().records_updated, 1);
+  } finally { db.close(); }
+});

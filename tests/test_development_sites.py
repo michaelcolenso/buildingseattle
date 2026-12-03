@@ -120,10 +120,27 @@ async def test_publishing_scopes_batches_and_fails_incomplete_acknowledgement():
         assert await sites.publish_snapshot(client, "https://example.com", "test", [snapshot]) == 100
     assert [len(batch["requested_ids"]) for batch in captured] == [40, 40, 20]
     assert [id_ for batch in captured for id_ in batch["requested_ids"]] == ids
+    assert [batch["log_run"] for batch in captured] == [False, False, True]
+    assert "run_records_updated" not in captured[0]
+    assert captured[-1]["run_records_updated"] == 0
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"processed": 0}))) as client:
         with pytest.raises(sites.RefreshError, match="acknowledge") as error:
             await sites.publish_snapshot(client, "https://example.com", "test", [snapshot])
         assert error.value.summary["phase"] == "publish"
+
+    matched_captured = []
+    def handle_matched(request):
+        import json
+        body = json.loads(request.content)
+        matched_captured.append(body)
+        return httpx.Response(200, json={"processed": len(body["requested_ids"]), "matched": len(body["sites"])})
+    matched_ids = [f"DV{i:07d}" for i in range(45)]
+    matched_sites = [{"site_id": id_, "status": "ACTIVE", "lot_sqft": 5000, "geometry": GEOMETRY, "source_updated_at": None} for id_ in matched_ids[:42]]
+    matched_snapshot = {"requested_ids": matched_ids, "sites": matched_sites, "fetched_at": "2026-11-01T00:00:00.000Z", "complete": True}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_matched)) as client:
+        assert await sites.publish_snapshot(client, "https://example.com", "test", [matched_snapshot]) == 45
+    assert [batch["log_run"] for batch in matched_captured] == [False, True]
+    assert matched_captured[-1]["run_records_updated"] == 42
 
 
 @pytest.mark.asyncio
