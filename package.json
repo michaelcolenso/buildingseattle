@@ -8,6 +8,6 @@
     "test:mcp": "node --test tests/mcp.test.js"
   },
   "devDependencies": {
-    "wrangler": "4.107.0"
+    "wrangler": "4.169.1"
   }
 }
