@@ -10,17 +10,21 @@ is older than its threshold, or missing, or when
 
   last_feed_status    status of the latest scheduled base-feed run
 
-is 'degraded': the Worker saw a full-dataset-replace pattern on the SDCI feed
-and fell back to newest-first reads (permits outside the newest pages then
-refresh only in the weekly sweep). Set FRESHNESS_ALLOW_DEGRADED=1 to report it
-without failing once you have confirmed SDCI publishes by full replace. Run
-daily by .github/workflows/data-freshness.yml, which opens an issue on failure.
+is 'degraded' and degraded runs are not allowed. 'degraded' means the Worker
+saw a full-dataset-replace pattern on the SDCI feed and fell back to
+newest-first reads (permits outside the newest pages then refresh only in the
+weekly sweep). SDCI does republish the whole feed: on 2026-11-27 and again on
+2026-12-02 every row of k44w-2dcq carried one shared :updated_at. So a degraded
+run is expected and only warns by default; set FRESHNESS_ALLOW_DEGRADED=0 (or
+pass --fail-on-degraded) to fail on it again. Run daily by
+.github/workflows/data-freshness.yml, which opens an issue on failure.
 
 Environment (all optional):
   BUILDINGSEATTLE_URL             site base URL (default https://buildingseattle.com)
   FRESHNESS_MAX_RECORD_AGE_DAYS   default 4 (permits are filed on weekdays,
                                   so a 3-day weekend alone reaches 3 days)
   FRESHNESS_MAX_INGEST_AGE_HOURS  default 36 (the Worker cron runs daily)
+  FRESHNESS_ALLOW_DEGRADED        default 1; 0 fails on a degraded base-feed run
 
 Note: /api/stats `last_ingest_at` counts any successful non-graph,
 non-development-site ingest, including `permit_enrichment` runs, so it can
@@ -84,7 +88,7 @@ def evaluate(stats, now, max_record_age_days=DEFAULT_MAX_RECORD_AGE_DAYS,
     feed_status = stats.get("last_feed_status") if isinstance(stats, dict) else None
     if feed_status == "degraded":
         if allow_degraded:
-            lines.append("warn base-feed run: degraded (full-replace pattern; FRESHNESS_ALLOW_DEGRADED=1)")
+            lines.append("warn base-feed run: degraded (SDCI republished the whole feed; older permits refresh in the weekly sweep)")
         else:
             ok = False
             lines.append("FAIL base-feed run: degraded (the SDCI feed looks fully replaced; see ingest_logs.error_message)")
@@ -110,8 +114,11 @@ def main(argv=None):
                         default=env_number("FRESHNESS_MAX_RECORD_AGE_DAYS", DEFAULT_MAX_RECORD_AGE_DAYS, float))
     parser.add_argument("--max-ingest-age-hours", type=float,
                         default=env_number("FRESHNESS_MAX_INGEST_AGE_HOURS", DEFAULT_MAX_INGEST_AGE_HOURS, float))
-    parser.add_argument("--allow-degraded", action="store_true",
-                        default=(os.environ.get("FRESHNESS_ALLOW_DEGRADED") or "").strip() == "1")
+    parser.add_argument("--allow-degraded", dest="allow_degraded", action="store_true",
+                        default=(os.environ.get("FRESHNESS_ALLOW_DEGRADED") or "1").strip() != "0",
+                        help="warn, not fail, on a degraded base-feed run (default)")
+    parser.add_argument("--fail-on-degraded", dest="allow_degraded", action="store_false",
+                        help="fail on a degraded base-feed run")
     args = parser.parse_args(argv)
 
     try:
