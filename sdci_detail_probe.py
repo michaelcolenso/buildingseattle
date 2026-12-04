@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 
 DETAIL_URL = "https://services.seattle.gov/portal/customize/LinkToRecord.aspx"
 LNI_CONTRACTOR_URL = "https://data.wa.gov/resource/ciwg-agsx.json"
+LNI_GENERAL_URL = "https://data.wa.gov/resource/m8qx-ubtq.json"
 DEFAULT_INPUT = "seattle_permits.jsonl"
 DEFAULT_JSONL_OUTPUT = "sdci_detail_probe_results.jsonl"
 DEFAULT_SUMMARY_OUTPUT = "sdci_detail_probe_summary.md"
@@ -172,7 +173,8 @@ async def run_probe(permit_numbers, concurrency):
 
 async def resolve_license(client, license_number):
     escaped_license = license_number.replace("'", "''")
-    params = {
+    where = f"contractorlicensenumber = '{escaped_license}'"
+    insurance_params = {
         "$select": ",".join(
             [
                 "businessname",
@@ -187,12 +189,45 @@ async def resolve_license(client, license_number):
             ]
         ),
         "$limit": "1",
-        "$where": f"contractorlicensenumber = '{escaped_license}'",
+        "$where": where,
     }
-    response = await client.get(LNI_CONTRACTOR_URL, params=params, timeout=30.0)
-    response.raise_for_status()
-    rows = response.json()
-    return rows[0] if rows else {}
+    general_params = {
+        "$select": ",".join(
+            [
+                "businessname",
+                "contractorlicensenumber",
+                "contractorlicensetypecodedesc",
+                "contractorlicensestatus",
+                "ubi",
+                "phonenumber",
+                "address1",
+                "address2",
+                "city",
+                "state",
+                "zip",
+                "specialtycode1desc",
+                "specialtycode2desc",
+                "licenseeffectivedate",
+            ]
+        ),
+        "$limit": "1",
+        "$where": where,
+    }
+    insurance_resp = await client.get(LNI_CONTRACTOR_URL, params=insurance_params, timeout=30.0)
+    insurance_resp.raise_for_status()
+    insurance_rows = insurance_resp.json()
+    merged = {}
+    try:
+        general_resp = await client.get(LNI_GENERAL_URL, params=general_params, timeout=30.0)
+        if general_resp.status_code == 200:
+            general_rows = general_resp.json()
+            if general_rows:
+                merged.update({k: v for k, v in general_rows[0].items() if v not in (None, "")})
+    except Exception:
+        pass
+    if insurance_rows:
+        merged.update({k: v for k, v in insurance_rows[0].items() if v not in (None, "")})
+    return merged
 
 
 async def enrich_with_license_data(results, concurrency):

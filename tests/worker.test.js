@@ -530,6 +530,11 @@ function createEnv() {
                 ubi: params[5],
                 insurance_amount: params[6],
                 insurance_expires_date: params[7],
+                specialties: params[8],
+                phone: params[9],
+                address: params[10],
+                years_active: params[11],
+                bonding_capacity: params[12],
               };
               if (existingIndex >= 0) {
                 contractors[existingIndex] = { ...contractors[existingIndex], ...contractor };
@@ -3426,4 +3431,91 @@ test("open permits offer alerts beside the timeline; closed permits do not (audi
   assert.doesNotMatch(closedHtml, /openModal\(\)/);
   assert.doesNotMatch(closedHtml, /Get an email if a contractor is attached/);
   assert.match(closedHtml, /<span class="bs-status"[^>]*>[^<]*Completed/);
+});
+
+test("POST /ingest/contractor/batch persists WA L&I contact, address, bond and specialties; contractor page renders them", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  const wrap = (sql, binds = []) => ({
+    sql,
+    binds,
+    bind: (...params) => wrap(sql, params),
+    all: async () => ({ results: db.prepare(sql).all(...binds) }),
+    first: async () => db.prepare(sql).get(...binds) ?? null,
+    run: async () => ({ success: true, meta: db.prepare(sql).run(...binds) }),
+  });
+  const env = {
+    INGEST_API_TOKEN: "test-ingest",
+    DB: {
+      prepare: (sql) => wrap(sql),
+      batch: async (statements) => {
+        db.exec("BEGIN");
+        try {
+          const out = statements.map((s) => ({ success: true, meta: db.prepare(s.sql).run(...s.binds) }));
+          db.exec("COMMIT");
+          return out;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+    },
+  };
+  try {
+    const res = await worker.fetch(
+      new Request("https://buildingseattle.com/ingest/contractor/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Ingest-Token": "test-ingest" },
+        body: JSON.stringify({
+          items: [
+            {
+              name: "Cascadia Builders LLC",
+              license_number: "CASCABL123AB",
+              license_status: "ACTIVE",
+              ubi: "604123456",
+              phone: "(206) 555-0144",
+              address: "100 Main St, Seattle, WA 98104",
+              specialty: "General Contractor",
+              specialties: "General, Commercial",
+              years_active: 11,
+              bonding_capacity: "$30,000",
+              insurance_amount: 1000000,
+              insurance_expires_date: "2027-06-01",
+            },
+          ],
+        }),
+      }),
+      env,
+      createCtx(),
+    );
+    assert.equal(res.status, 200);
+    const saved = db.prepare("SELECT * FROM contractors WHERE slug = 'cascadia-builders-llc'").get();
+    assert.equal(saved.phone, "(206) 555-0144");
+    assert.equal(saved.address, "100 Main St, Seattle, WA 98104");
+    assert.equal(saved.bonding_capacity, "$30,000");
+    assert.equal(saved.years_active, 11);
+    assert.equal(saved.specialties, "General, Commercial");
+
+    const html = await (
+      await worker.fetch(new Request("https://buildingseattle.com/contractor/cascadia-builders-llc"), env, createCtx())
+    ).text();
+    assert.match(html, /\(206\) 555-0144/);
+    assert.match(html, /100 Main St, Seattle, WA 98104/);
+    assert.match(html, /\$30,000/);
+    assert.match(html, /11 years/);
+    assert.match(html, /General, Commercial/);
+    assert.match(html, /data-watchlist-form/);
+  } finally {
+    db.close();
+  }
+});
+
+test("GET /permits includes a contextual dataset CTA", async () => {
+  const html = await (
+    await worker.fetch(new Request("https://buildingseattle.com/permits?neighborhood=Ballard"), createEnv(), createCtx())
+  ).text();
+  assert.match(html, /utm_content=permits/);
+  assert.match(html, /Ballard permits in a spreadsheet/);
 });

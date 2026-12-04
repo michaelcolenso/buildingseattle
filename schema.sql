@@ -170,12 +170,20 @@ CREATE TABLE IF NOT EXISTS watchlists (
     status TEXT DEFAULT 'active',
     last_briefed_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    confirmation_token_hash TEXT,
+    unsubscribe_token TEXT,
+    confirmation_sent_at DATETIME,
+    confirmed_at DATETIME,
+    unsubscribed_at DATETIME,
+    last_notified_permit_id INTEGER DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_watchlists_email ON watchlists(email);
 CREATE INDEX IF NOT EXISTS idx_watchlists_status ON watchlists(status);
 CREATE INDEX IF NOT EXISTS idx_watchlists_entity ON watchlists(entity_type, entity_value);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_watchlists_email_entity ON watchlists(email, entity_type, entity_value);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_watchlists_unsubscribe_token ON watchlists(unsubscribe_token) WHERE unsubscribe_token IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_permits_zoning ON permits(zoning);
 CREATE INDEX IF NOT EXISTS idx_permits_parent_permit_number ON permits(parent_permit_number);
 CREATE INDEX IF NOT EXISTS idx_permits_contractor_id ON permits(contractor_id);
