@@ -54,6 +54,14 @@ def test_flatten_enrichment_prefers_lni_business_name():
             "businessname": "Green Built Northwest LLC",
             "licensestatusdesc": "ACTIVE",
             "ubi": "603448643",
+            "phonenumber": "2065550199",
+            "address1": "123 PINE ST",
+            "city": "SEATTLE",
+            "state": "WA",
+            "zip": "98101",
+            "specialtycode1desc": "GENERAL",
+            "specialtycode2desc": "ELECTRICAL",
+            "licenseeffectivedate": "2018-01-01T00:00:00.000",
         },
         "application_info": {"Review Level": "Field"},
         "other_info": {"Number of Existing Units": "1"},
@@ -64,5 +72,10 @@ def test_flatten_enrichment_prefers_lni_business_name():
     assert flattened["contractor_name"] == "Green Built Northwest LLC"
     assert flattened["contractor_license"] == "GREENBN861QE"
     assert flattened["contractor_license_status"] == "ACTIVE"
+    assert flattened["contractor_phone"] == "(206) 555-0199"
+    assert flattened["contractor_address"] == "123 Pine St, Seattle, WA 98101"
+    assert flattened["contractor_specialty"] == "General Contractor"
+    assert flattened["contractor_specialties"] == "General, Electrical"
+    assert isinstance(flattened["contractor_years_active"], int) and flattened["contractor_years_active"] >= 8
     assert flattened["review_level"] == "Field"
     assert flattened["housing_units_existing"] == "1"

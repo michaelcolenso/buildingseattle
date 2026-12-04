@@ -3,8 +3,10 @@
 
 import argparse
 import asyncio
+from datetime import date
 import json
 from pathlib import Path
+import re
 
 import httpx
 
@@ -39,12 +41,75 @@ def pick_enrichment_targets(permits, limit, missing_contractors_only=True):
     return targets
 
 
+def _smart_title(value):
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not text:
+        return ""
+    letters = re.sub(r"[^A-Za-z]", "", text)
+    if letters and letters == letters.upper():
+        return text.title()
+    return text
+
+
+def format_us_phone(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    digits = re.sub(r"\D", "", text)
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    if len(digits) == 10:
+        return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+    return text
+
+
+def format_lni_address(row):
+    if not row:
+        return None
+    street_parts = [_smart_title(row.get("address1")), _smart_title(row.get("address2"))]
+    street = ", ".join(p for p in street_parts if p)
+    city = _smart_title(row.get("city"))
+    state = str(row.get("state") or "").strip().upper()
+    zip_code = str(row.get("zip") or "").strip()
+    region = " ".join(p for p in (state, zip_code) if p)
+    full = ", ".join(p for p in (street, city, region) if p)
+    return full or None
+
+
+def format_lni_specialties(row):
+    if not row:
+        return None, None
+    seen = []
+    for key in ("specialtycode1desc", "specialtycode2desc"):
+        val = _smart_title(row.get(key))
+        if val and val not in seen:
+            seen.append(val)
+    if not seen:
+        return None, None
+    primary = "General Contractor" if seen[0].lower() == "general" else seen[0]
+    return primary, ", ".join(seen)
+
+
+def compute_years_active(effective_date, today=None):
+    raw = str(effective_date or "").strip()
+    if len(raw) < 10:
+        return None
+    try:
+        start = date.fromisoformat(raw[:10])
+    except ValueError:
+        return None
+    ref = today or date.today()
+    years = ref.year - start.year - ((ref.month, ref.day) < (start.month, start.day))
+    return max(0, years)
+
+
 def flatten_enrichment(result):
     """Flatten probe output into the Worker enrichment contract."""
     application_info = result.get("application_info") or {}
     other_info = result.get("other_info") or {}
     disclosure = result.get("contractor_disclosure") or {}
     lookup = result.get("contractor_license_lookup") or {}
+    specialty, specialties = format_lni_specialties(lookup)
 
     return {
         "permit_number": result.get("permit_number"),
@@ -57,10 +122,15 @@ def flatten_enrichment(result):
         "work_performed_by": disclosure.get("performing_work"),
         "contractor_license": disclosure.get("contractor_license"),
         "contractor_name": lookup.get("businessname"),
-        "contractor_license_status": lookup.get("licensestatusdesc"),
+        "contractor_license_status": lookup.get("licensestatusdesc") or lookup.get("contractorlicensestatus"),
         "contractor_ubi": lookup.get("ubi"),
         "contractor_insurance_amount": lookup.get("insuranceamt"),
         "contractor_insurance_expires_date": lookup.get("expirationdate"),
+        "contractor_phone": format_us_phone(lookup.get("phonenumber")),
+        "contractor_address": format_lni_address(lookup),
+        "contractor_specialty": specialty,
+        "contractor_specialties": specialties,
+        "contractor_years_active": compute_years_active(lookup.get("licenseeffectivedate")),
         "parcel_number": result.get("parcel"),
         # housing_units_added / housing_units_removed now come from the base
         # SDCI open-data feed (sdci_scraper.py), so they are no longer scraped

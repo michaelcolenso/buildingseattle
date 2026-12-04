@@ -38,6 +38,15 @@ import {
   countLabel, formatCount, smartTitleCase, displayName, statusLabel, isClosedPermitStatus, roleLabel, roleList,
   formatCalendarDate, formatMonthYear, latestSourceEventDate, renderDatasetCta, renderAlertCta,
 } from "./site_content.js";
+import {
+  WATCHLIST_PERMITS_PER_DIGEST,
+  WATCHLIST_SEND_BATCH_LIMIT,
+  WATCHLIST_SLUG_MAX_LENGTH,
+  buildWatchlistDigestEmail,
+  isValidWatchlistEntityType,
+  renderWatchlistCard,
+  watchlistEntityUrl,
+} from "./watchlists.js";
 import { getBasisResetRadar, ingestBasisResetEvent, renderBasisResetRadarBody } from "./basis_reset_routes.js";
 import {
   developmentSiteJoin, developmentSiteColumns, withDevelopmentSiteFields,
@@ -138,7 +147,7 @@ async function handleCspReport(request) {
 // template change so stale entries are bypassed.
 const HTML_CACHE_VERSION = "v11";
 const HTML_CACHE_EXCLUDED_PREFIXES = [
-  "/api/", "/admin", "/ingest/", "/leads", "/alerts",
+  "/api/", "/admin", "/ingest/", "/leads", "/alerts", "/watchlists",
   "/social/", "/icons/", "/.well-known/", "/openapi", "/api-docs",
   "/robots.txt", "/sitemap", "/favicon", "/og-image", "/site.webmanifest",
   "/409508639a064e738971e5aa92be599e.txt",
@@ -291,6 +300,18 @@ export default {
 
       if (path === "/alerts/unsubscribe" && (request.method === "GET" || request.method === "POST")) {
         return secure(await handleAlertUnsubscribe(request, env));
+      }
+
+      if (path === "/watchlists/subscribe" && request.method === "POST") {
+        return secure(await handleWatchlistSubscription(request, env));
+      }
+
+      if (path === "/watchlists/confirm" && (request.method === "GET" || request.method === "POST")) {
+        return secure(await handleWatchlistConfirmation(request, env));
+      }
+
+      if (path === "/watchlists/unsubscribe" && (request.method === "GET" || request.method === "POST")) {
+        return secure(await handleWatchlistUnsubscribe(request, env));
       }
 
       // Public JSON API and MCP: resolve the caller's tier once (anonymous or
@@ -753,7 +774,7 @@ const DISCOVERY_LINKS = [
 
 // Same-origin POST endpoints: no CORS, JSON or form bodies only, Origin-checked.
 function isFormPostPath(path) {
-  return path === "/leads" || path.startsWith("/alerts/");
+  return path === "/leads" || path.startsWith("/alerts/") || path.startsWith("/watchlists/");
 }
 
 // Public read API + MCP: tiered caps and rate limits. Admin and the Access
@@ -2384,6 +2405,465 @@ export async function sendPendingPermitAlerts(env) {
   return { sent, failed, skipped };
 }
 
+async function resolveWatchlistEntity(env, entityType, entityValue) {
+  if (entityType === "contractor") {
+    const curated = await env.DB.prepare("SELECT name FROM contractors WHERE slug = ?").bind(entityValue).first();
+    if (curated?.name) return displayName(curated.name) || smartTitleCase(curated.name);
+    const org = await env.DB.prepare("SELECT name FROM people_orgs WHERE slug = ?").bind(entityValue).first();
+    if (org?.name) return displayName(org.name) || smartTitleCase(org.name);
+    return null;
+  }
+  if (entityType === "neighborhood") {
+    const nb = await env.DB.prepare("SELECT name FROM neighborhoods WHERE slug = ?").bind(entityValue).first();
+    return nb?.name ? String(nb.name).trim() : null;
+  }
+  if (entityType === "address") {
+    const addr = await env.DB.prepare("SELECT display_address, normalized_address FROM addresses WHERE slug = ?")
+      .bind(entityValue)
+      .first();
+    if (!addr) return null;
+    return smartTitleCase(cleanFeedText(addr.display_address) || cleanFeedText(addr.normalized_address)) || "Seattle property";
+  }
+  return null;
+}
+
+async function handleWatchlistSubscription(request, env) {
+  if (!env.EMAIL) {
+    return formJsonResponse({ error: "Watchlists are temporarily unavailable" }, 503);
+  }
+
+  const rejected = await checkPublicFormRequest(request, env, {
+    scope: "alerts",
+    binding: "ALERTS_RATE_LIMITER",
+    hourlyLimit: ALERT_IP_HOURLY_LIMIT,
+  });
+  if (rejected) return rejected;
+
+  const data = await readJsonObject(request);
+  if (!data) {
+    return formJsonResponse({ error: "Invalid JSON" }, 400);
+  }
+
+  const email = String(data.email || "").trim().toLowerCase();
+  const entityType = String(data.entity_type || "").trim().toLowerCase();
+  const entityValue = String(data.entity_value || "").trim().toLowerCase();
+  if (!isValidEmail(email) || !isValidWatchlistEntityType(entityType) || !entityValue || entityValue.length > WATCHLIST_SLUG_MAX_LENGTH) {
+    return formJsonResponse({ error: "A valid email and entity target are required" }, 400);
+  }
+
+  let humanVerified = false;
+  if (turnstileEnabled(env)) {
+    humanVerified = await verifyTurnstile(env, data.turnstile_token, clientIp(request));
+    if (!humanVerified) {
+      return formJsonResponse({ error: "Please complete the verification and try again" }, 403);
+    }
+  }
+
+  const entityLabel = await resolveWatchlistEntity(env, entityType, entityValue);
+  if (!entityLabel) {
+    return formJsonResponse({ error: "Watched entity not found" }, 404);
+  }
+
+  const suppressed = await env.DB.prepare("SELECT 1 AS suppressed FROM alert_email_suppressions WHERE email = ?")
+    .bind(email)
+    .first();
+  if (suppressed) {
+    return formJsonResponse(ALERT_ACCEPTED, 202);
+  }
+
+  const existing = await env.DB.prepare(`
+    SELECT
+      id,
+      status,
+      confirmation_sent_at,
+      confirmation_sent_at > datetime('now', ?) AS recently_sent
+    FROM watchlists
+    WHERE lower(email) = ? AND entity_type = ? AND entity_value = ?
+  `)
+    .bind(`-${ALERT_RESEND_COOLDOWN_MINUTES} minutes`, email, entityType, entityValue)
+    .first();
+  if (existing?.status === "active") {
+    return formJsonResponse(ALERT_ACCEPTED, 202);
+  }
+  if (existing?.status === "unsubscribed" && !humanVerified) {
+    return formJsonResponse(ALERT_ACCEPTED, 202);
+  }
+  if (existing?.status === "pending" && Number(existing.recently_sent)) {
+    return formJsonResponse(ALERT_ACCEPTED, 202);
+  }
+
+  const emailCap = await checkRateLimit(env, {
+    key: await rateLimitKey("alerts:email", email),
+    limit: ALERT_EMAIL_DAILY_LIMIT,
+    windowSeconds: 86400,
+  });
+  if (!emailCap.allowed) {
+    if (emailCap.reason === "unavailable") return rateLimitedFormResponse("unavailable");
+    return formJsonResponse(
+      {
+        error:
+          `This email address has already been sent ${ALERT_EMAIL_DAILY_LIMIT} alert confirmations today. ` +
+          "Check your inbox (and spam folder) for an earlier confirmation link, or try again tomorrow.",
+      },
+      429,
+      { "Retry-After": "86400" },
+    );
+  }
+
+  const confirmationToken = createAlertToken();
+  const confirmationTokenHash = await hashAlertToken(confirmationToken);
+  const unsubscribeToken = createAlertToken();
+
+  await env.DB.prepare(`
+    INSERT INTO watchlists (
+      email,
+      company,
+      interest,
+      entity_type,
+      entity_value,
+      entity_label,
+      cadence,
+      source,
+      status,
+      confirmation_token_hash,
+      unsubscribe_token,
+      confirmation_sent_at,
+      created_at,
+      updated_at
+    )
+    VALUES (?, '', 'new_permits', ?, ?, ?, 'daily', 'entity_page', 'pending', ?, ?, datetime('now'), datetime('now'), datetime('now'))
+    ON CONFLICT(email, entity_type, entity_value) DO UPDATE SET
+      entity_label = excluded.entity_label,
+      status = 'pending',
+      confirmation_token_hash = excluded.confirmation_token_hash,
+      unsubscribe_token = excluded.unsubscribe_token,
+      confirmation_sent_at = datetime('now'),
+      confirmed_at = NULL,
+      unsubscribed_at = NULL,
+      updated_at = datetime('now')
+    WHERE watchlists.status != 'active'
+  `)
+    .bind(email, entityType, entityValue, entityLabel, confirmationTokenHash, unsubscribeToken)
+    .run();
+
+  const confirmationUrl = `${BASE_URL}/watchlists/confirm?token=${encodeURIComponent(confirmationToken)}`;
+  const blockUrl = `${BASE_URL}/watchlists/unsubscribe?token=${encodeURIComponent(unsubscribeToken)}&scope=all`;
+  try {
+    await env.EMAIL.send({
+      from: ALERT_EMAIL_FROM,
+      to: email,
+      subject: `Confirm watchlist alerts for ${entityLabel}`,
+      text: [
+        "Confirm your Building Seattle watchlist.",
+        "",
+        `Target: ${entityLabel} (${entityType})`,
+        "",
+        `Confirm: ${confirmationUrl}`,
+        `This link expires in ${ALERT_CONFIRMATION_TTL_DAYS} days.`,
+        "",
+        "You will receive a daily digest only when new permits are filed for this target.",
+        "",
+        `Didn't ask for this? Ignore this email, or stop all Building Seattle email to this address: ${blockUrl}`,
+      ].join("\n"),
+      html: `
+        <h1>Confirm your watchlist alert</h1>
+        <p><strong>${escapeHtml(entityLabel)}</strong> (${escapeHtml(entityType)})</p>
+        <p><a href="${escapeHtml(confirmationUrl)}">Confirm watchlist alerts</a> (expires in ${ALERT_CONFIRMATION_TTL_DAYS} days)</p>
+        <p>You will receive a daily email only when new permits are filed for this target.</p>
+        <p style="color:#666;font-size:0.9em;">Didn't ask for this? Ignore this email, or <a href="${escapeHtml(blockUrl)}">stop all Building Seattle email to this address</a>.</p>
+      `,
+    });
+  } catch (error) {
+    await env.DB.prepare(`
+      DELETE FROM watchlists
+      WHERE lower(email) = ?
+        AND entity_type = ?
+        AND entity_value = ?
+        AND confirmation_token_hash = ?
+        AND status = 'pending'
+    `)
+      .bind(email, entityType, entityValue, confirmationTokenHash)
+      .run();
+    console.error("Watchlist confirmation email failed:", error);
+    return formJsonResponse({ error: "Confirmation email could not be sent" }, 503);
+  }
+
+  return formJsonResponse(ALERT_ACCEPTED, 202);
+}
+
+async function handleWatchlistConfirmation(request, env) {
+  if (request.method === "POST" && isCrossSiteRequest(request)) {
+    return renderAlertResult("Request refused", "Confirm your watchlist from the link in your email.", 403);
+  }
+  const { token } = await readAlertTokenAndScope(request);
+  if (!token) {
+    return renderAlertResult("Invalid confirmation link", "This confirmation link is missing its token.", 400);
+  }
+
+  const tokenHash = await hashAlertToken(token);
+  const expiry = `-${ALERT_CONFIRMATION_TTL_DAYS} days`;
+  const watchlist = await env.DB.prepare(`
+    SELECT id, entity_type, entity_value, entity_label
+    FROM watchlists
+    WHERE confirmation_token_hash = ?
+      AND status = 'pending'
+      AND confirmation_sent_at > datetime('now', ?)
+  `)
+    .bind(tokenHash, expiry)
+    .first();
+  if (!watchlist) {
+    return renderAlertResult(
+      "Confirmation link expired",
+      "This link has already been used or is no longer valid. Return to the page to request a new one.",
+      404,
+    );
+  }
+
+  const label = watchlist.entity_label || watchlist.entity_value;
+  if (request.method !== "POST") {
+    return renderAlertResult(
+      "Confirm your watchlist alert",
+      `Press the button to start daily new-permit alerts for ${label}.`,
+      200,
+      renderAlertActionForm("/watchlists/confirm", token, [{ label: "Confirm watchlist alerts" }]),
+    );
+  }
+
+  const result = await env.DB.prepare(`
+    UPDATE watchlists
+    SET
+      status = 'active',
+      confirmation_token_hash = NULL,
+      confirmed_at = datetime('now'),
+      unsubscribed_at = NULL,
+      last_notified_permit_id = COALESCE((SELECT MAX(id) FROM permits), 0),
+      updated_at = datetime('now')
+    WHERE id = ? AND status = 'pending' AND confirmation_token_hash = ?
+  `)
+    .bind(watchlist.id, tokenHash)
+    .run();
+  if (!Number(result?.meta?.changes)) {
+    return renderAlertResult("Confirmation link expired", "This link has already been used.", 404);
+  }
+
+  const targetUrl = watchlistEntityUrl(BASE_URL, watchlist.entity_type, watchlist.entity_value);
+  return renderAlertResult(
+    "Watchlist confirmed",
+    `You will receive a daily digest when new Seattle permits are filed for ${label}.`,
+    200,
+    `<p style="margin-bottom:1.5rem;"><a href="${escapeHtml(targetUrl)}" style="color:var(--accent);font-weight:650;text-decoration:none;">Return to ${escapeHtml(label)} &rarr;</a></p>`,
+  );
+}
+
+async function handleWatchlistUnsubscribe(request, env) {
+  const { token, scope } = await readAlertTokenAndScope(request);
+  const watchlist = token
+    ? await env.DB.prepare(`
+      SELECT id, email, entity_type, entity_value, entity_label
+      FROM watchlists
+      WHERE unsubscribe_token = ?
+    `)
+        .bind(token)
+        .first()
+    : null;
+
+  if (!watchlist) {
+    return renderAlertResult("Invalid unsubscribe link", "This unsubscribe link is not valid.", 404);
+  }
+
+  const label = watchlist.entity_label || watchlist.entity_value;
+  if (request.method !== "POST") {
+    const actions = [{ label: `Stop alerts for ${label}` }];
+    actions.push({ label: "Stop all Building Seattle email to this address", scope: "all", secondary: true });
+    return renderAlertResult(
+      scope === "all" ? "Stop all email to this address?" : "Stop this watchlist?",
+      scope === "all"
+        ? "Press the button below and Building Seattle will not email this address again, for any permit or watchlist."
+        : `Press the button to stop new-permit alerts for ${label}.`,
+      200,
+      renderAlertActionForm(`/watchlists/unsubscribe?token=${encodeURIComponent(token)}`, token, scope === "all" ? actions.reverse() : actions),
+    );
+  }
+
+  const email = String(watchlist.email || "").toLowerCase();
+  if (scope === "all") {
+    await env.DB.prepare(`
+      INSERT INTO alert_email_suppressions (email, reason, created_at)
+      VALUES (?, 'user_request', datetime('now'))
+      ON CONFLICT(email) DO NOTHING
+    `)
+      .bind(email)
+      .run();
+    await env.DB.prepare(`
+      UPDATE permit_alert_subscriptions
+      SET status = 'unsubscribed', confirmation_token_hash = NULL, unsubscribed_at = datetime('now'), updated_at = datetime('now')
+      WHERE lower(email) = ?
+    `)
+      .bind(email)
+      .run();
+  }
+
+  await env.DB.prepare(`
+    UPDATE watchlists
+    SET
+      status = 'unsubscribed',
+      confirmation_token_hash = NULL,
+      unsubscribed_at = datetime('now'),
+      updated_at = datetime('now')
+    WHERE ${scope === "all" ? "lower(email) = ?" : "id = ?"}
+  `)
+    .bind(scope === "all" ? email : watchlist.id)
+    .run();
+
+  return renderAlertResult(
+    "Watchlist stopped",
+    scope === "all"
+      ? "Building Seattle will not email this address again."
+      : `You will no longer receive new-permit alerts for ${label}.`,
+  );
+}
+
+async function findNewWatchlistPermits(env, watchlist) {
+  const afterId = Number(watchlist.last_notified_permit_id) || 0;
+  if (watchlist.entity_type === "contractor") {
+    const { results } = await env.DB.prepare(`
+      SELECT DISTINCT p.id, p.permit_number, p.address, p.type, p.value, p.status
+      FROM permits p
+      WHERE p.id > ?
+        AND (
+          p.contractor_id IN (SELECT id FROM contractors WHERE slug = ?)
+          OR p.id IN (
+            SELECT pp.permit_id
+            FROM permit_participants pp
+            JOIN people_orgs po ON po.id = pp.people_org_id
+            WHERE po.slug = ?
+          )
+        )
+      ORDER BY p.id DESC
+      LIMIT ${WATCHLIST_PERMITS_PER_DIGEST}
+    `)
+      .bind(afterId, watchlist.entity_value, watchlist.entity_value)
+      .all();
+    return results || [];
+  }
+  if (watchlist.entity_type === "neighborhood") {
+    const { results } = await env.DB.prepare(`
+      SELECT DISTINCT p.id, p.permit_number, p.address, p.type, p.value, p.status
+      FROM permits p
+      WHERE p.id > ?
+        AND (
+          p.address_id IN (
+            SELECT an.address_id
+            FROM address_neighborhoods an
+            JOIN neighborhoods n ON n.id = an.neighborhood_id
+            WHERE n.slug = ?
+          )
+          OR lower(trim(p.neighborhood)) = (
+            SELECT lower(trim(name)) FROM neighborhoods WHERE slug = ?
+          )
+        )
+      ORDER BY p.id DESC
+      LIMIT ${WATCHLIST_PERMITS_PER_DIGEST}
+    `)
+      .bind(afterId, watchlist.entity_value, watchlist.entity_value)
+      .all();
+    return results || [];
+  }
+  if (watchlist.entity_type === "address") {
+    const { results } = await env.DB.prepare(`
+      SELECT p.id, p.permit_number, p.address, p.type, p.value, p.status
+      FROM permits p
+      JOIN addresses a ON a.id = p.address_id
+      WHERE p.id > ? AND a.slug = ?
+      ORDER BY p.id DESC
+      LIMIT ${WATCHLIST_PERMITS_PER_DIGEST}
+    `)
+      .bind(afterId, watchlist.entity_value)
+      .all();
+    return results || [];
+  }
+  return [];
+}
+
+export async function sendPendingWatchlistDigests(env) {
+  if (!env.EMAIL) {
+    console.warn("Watchlist digest delivery skipped because the EMAIL binding is unavailable.");
+    return { sent: 0, failed: 0, skipped: 0 };
+  }
+
+  let rows;
+  try {
+    const res = await env.DB.prepare(`
+      SELECT id, email, entity_type, entity_value, entity_label, unsubscribe_token, last_notified_permit_id
+      FROM watchlists w
+      WHERE w.status = 'active'
+        AND w.confirmed_at IS NOT NULL
+        AND w.unsubscribe_token IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM alert_email_suppressions x WHERE x.email = lower(w.email))
+      ORDER BY w.id ASC
+      LIMIT ${WATCHLIST_SEND_BATCH_LIMIT}
+    `).all();
+    rows = res?.results || [];
+  } catch (error) {
+    console.warn("Watchlist digest query failed:", error?.message || error);
+    return { sent: 0, failed: 0, skipped: 0 };
+  }
+
+  let sent = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const watchlist of rows) {
+    const permits = await findNewWatchlistPermits(env, watchlist);
+    if (!permits.length) {
+      skipped++;
+      continue;
+    }
+
+    const maxPermitId = permits.reduce((max, p) => Math.max(max, Number(p.id) || 0), Number(watchlist.last_notified_permit_id) || 0);
+    const unsubscribeUrl = `${BASE_URL}/watchlists/unsubscribe?token=${encodeURIComponent(watchlist.unsubscribe_token)}`;
+    const blockAllUrl = `${unsubscribeUrl}&scope=all`;
+    const message = buildWatchlistDigestEmail({
+      baseUrl: BASE_URL,
+      watchlist,
+      permits,
+      unsubscribeUrl,
+      blockAllUrl,
+    });
+
+    try {
+      await env.EMAIL.send({
+        from: ALERT_EMAIL_FROM,
+        to: watchlist.email,
+        subject: message.subject,
+        text: message.text,
+        html: message.html,
+        headers: {
+          "List-Unsubscribe": `<${unsubscribeUrl}>`,
+          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        },
+      });
+    } catch (error) {
+      failed++;
+      console.error(`Watchlist digest delivery failed for watchlist ${watchlist.id}:`, error);
+      continue;
+    }
+
+    await env.DB.prepare(`
+      UPDATE watchlists
+      SET
+        last_notified_permit_id = MAX(COALESCE(last_notified_permit_id, 0), ?),
+        last_briefed_at = datetime('now'),
+        updated_at = datetime('now')
+      WHERE id = ?
+    `)
+      .bind(maxPermitId, watchlist.id)
+      .run();
+    sent++;
+  }
+
+  return { sent, failed, skipped };
+}
+
 function isValidEmail(value) {
   return value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
@@ -2963,6 +3443,9 @@ async function renderPermitBrowser(request, env) {
             ${cards || emptyResults}
         </section>
         ${totalPages > 1 ? renderPagination(url, page, totalPages, total, permits.length, offset) : ""}
+        <div style="margin:2rem 0;">
+            ${renderDatasetCta({ context: "permits", subject: neighborhood ? `${neighborhood} permits` : "Seattle permits", count: total })}
+        </div>
         <section class="permit-guide" aria-labelledby="permit-guide-heading">
             <h2 id="permit-guide-heading">How to search Seattle permit records</h2>
             <p>Start with a street address, permit number, or contractor, then combine the neighborhood, permit type, and status filters to narrow the public Seattle Department of Construction &amp; Inspections record. Each result surfaces the project description, declared valuation, issue date, current status, and linked property or contractor history. The data is refreshed daily.</p>
@@ -4147,6 +4630,7 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
     );
   }
 
+  const watchlistTurnstileKey = turnstileEnabled(env) ? String(env.TURNSTILE_SITE_KEY || "") : "";
   const licenseStatusRaw = contractor.license_status ? String(contractor.license_status).trim() : "";
   const licenseStatusUpper = licenseStatusRaw.toUpperCase();
   const licenseBadgeColor =
@@ -4166,7 +4650,14 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
         year: "numeric",
       })
     : null;
-  const hasCredentials = Boolean(contractor.license_number || contractor.ubi || insuranceFormatted);
+  const hasCredentials = Boolean(
+    contractor.license_number ||
+      contractor.ubi ||
+      insuranceFormatted ||
+      contractor.bonding_capacity ||
+      contractor.years_active ||
+      contractor.specialties,
+  );
   const credentialsCard = hasCredentials
     ? `<div class="bs-card">
           <h3 style="margin-top:0">WA L&amp;I Credentials</h3>
@@ -4178,6 +4669,9 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
           ${contractor.license_number ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">License</span> <span style="font-weight:600;font-family:monospace">${escapeHtml(contractor.license_number)}</span></p>` : ""}
           ${contractor.ubi ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">UBI</span> <span style="font-weight:600;font-family:monospace">${escapeHtml(contractor.ubi)}</span></p>` : ""}
           ${insuranceFormatted ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Insurance</span> <span style="font-weight:600">${escapeHtml(insuranceFormatted)}</span>${insuranceExpiry ? ` <span style="color:var(--text-muted);font-size:0.8125rem">(through ${escapeHtml(insuranceExpiry)})</span>` : ""}</p>` : ""}
+          ${contractor.bonding_capacity ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Bonding</span> <span style="font-weight:600">${escapeHtml(contractor.bonding_capacity)}</span></p>` : ""}
+          ${contractor.years_active ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Licensed</span> <span style="font-weight:600">${escapeHtml(countLabel(contractor.years_active, "year"))}</span></p>` : ""}
+          ${contractor.specialties ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Specialties</span> <span style="font-weight:500">${escapeHtml(displayName(contractor.specialties))}</span></p>` : ""}
           <p style="margin:1rem 0 0;font-size:0.75rem;color:var(--text-muted)">Verified via WA Labor &amp; Industries</p>
         </div>`
     : "";
@@ -4395,7 +4889,13 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
                 }
             </div>
             <div>
-                ${renderAlertCta({ permits: permits.results || [], subject: contractorDisplayName })}
+                ${renderWatchlistCard({
+                  entityType: "contractor",
+                  entityValue: slug,
+                  entityLabel: contractorDisplayName,
+                  permits: permits.results || [],
+                  turnstileSiteKey: watchlistTurnstileKey,
+                })}
                 ${credentialsCard}
                 <div class="bs-card">
                     <h3>Market Specialization</h3>
@@ -4455,11 +4955,12 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
                         </div>
                     </div>
 
-                    <div style="padding-top:1rem; border-top:1px solid var(--border)">
+                    ${contractor.phone || contractor.email || contractorWebsite || contractor.address ? `<div style="padding-top:1rem; border-top:1px solid var(--border)">
                         ${contractor.phone ? `<p style="margin:0.5rem 0">Phone <span style="font-weight:500">${escapeHtml(contractor.phone)}</span></p>` : ""}
                         ${contractor.email ? `<p style="margin:0.5rem 0">Email <span style="font-weight:500">${escapeHtml(contractor.email)}</span></p>` : ""}
                         ${contractorWebsite ? `<p style="margin:0.5rem 0">Web <a href="${escapeHtml(contractorWebsite)}" target="_blank" rel="noopener" style="color:var(--accent); text-decoration:none">${escapeHtml(contractorWebsite.replace("https://", "").replace("http://", ""))}</a></p>` : ""}
-                    </div>
+                        ${contractor.address ? `<p style="margin:0.5rem 0">Address <span style="font-weight:500">${escapeHtml(displayName(contractor.address))}</span></p>` : ""}
+                    </div>` : ""}
                 </div>
                 ${renderDatasetCta({ context: "contractor", subject: `${contractorDisplayName}'s permits`, count: totalPermits })}
             </div>
@@ -4467,6 +4968,8 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
     </div>
     </main>
     ${renderFooter()}
+    ${watchlistTurnstileKey ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>' : ""}
+    <script src="/brand/watchlist.js" defer></script>
 </body>
 </html>`;
 
@@ -5276,7 +5779,18 @@ function renderBasisResetUnavailable() {
   });
 }
 
-function renderEntityDoc({ title, description, canonical, jsonLd, noindex, ogType = "website", body, activeNav = "permits" }) {
+function renderEntityDoc({
+  title,
+  description,
+  canonical,
+  jsonLd,
+  noindex,
+  ogType = "website",
+  body,
+  activeNav = "permits",
+  includeWatchlistScript = false,
+  hasTurnstile = false,
+}) {
   const metaDescription = truncateMetaDescription(description);
   const socialImage = `${BASE_URL}/social/${socialImageForCanonical(canonical)}.png`;
   return `<!DOCTYPE html>
@@ -5322,6 +5836,8 @@ function renderEntityDoc({ title, description, canonical, jsonLd, noindex, ogTyp
         ${body}
     </main>
     ${renderFooter()}
+    ${includeWatchlistScript && hasTurnstile ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>' : ""}
+    ${includeWatchlistScript ? '<script src="/brand/watchlist.js" defer></script>' : ""}
 </body>
 </html>`;
 }
@@ -8255,6 +8771,7 @@ async function renderAddressPage(slug, env, request) {
     : firstMonth
       ? `Permit activity at this address dates to ${firstMonth}`
       : "";
+  const watchlistTurnstileKey = turnstileEnabled(env) ? String(env.TURNSTILE_SITE_KEY || "") : "";
   const guideSentence = `Each permit below links to its own record with status, dates, and the work description${relatedHtml ? ", and nearby addresses in the same neighborhood are listed alongside" : ""}.`;
 
   const body = `
@@ -8297,7 +8814,13 @@ async function renderAddressPage(slug, env, request) {
         </div>
       </div>
       <div>
-        ${renderAlertCta({ permits, subject: display })}
+        ${renderWatchlistCard({
+          entityType: "address",
+          entityValue: address.slug || slug,
+          entityLabel: display,
+          permits,
+          turnstileSiteKey: watchlistTurnstileKey,
+        })}
         ${projectsHtml ? `<div class="bs-card"><h3>Inferred projects</h3>${projectsHtml}</div>` : ""}
         ${participantsHtml ? `<div class="bs-card"><h3>Contractors &amp; participants</h3>${participantsHtml}</div>` : ""}
         ${relatedHtml ? `<div class="bs-card"><h3>Nearby addresses${neighborhood ? ` in ${escapeHtml(neighborhood.name)}` : ""}</h3>${relatedHtml}<p style="margin:0.75rem 0 0;font-size:0.85rem;"><a class="ent-link" href="/addresses${neighborhood ? `?neighborhood=${encodeURIComponent(neighborhood.name)}` : ""}">All addresses${neighborhood ? ` in ${escapeHtml(neighborhood.name)}` : ""} &rarr;</a></p></div>` : ""}
@@ -8313,6 +8836,8 @@ async function renderAddressPage(slug, env, request) {
       jsonLd,
       noindex,
       ogType: "place",
+      includeWatchlistScript: true,
+      hasTurnstile: Boolean(watchlistTurnstileKey),
       body: `${body}${renderDataTrustNote(latestPermitActivity(permits), "Property totals aggregate public permit records; declared value is not verified project cost.", "entity")}`,
     }),
     { headers: { "Content-Type": "text/html", "Cache-Control": "public, max-age=3600" } },
@@ -8655,6 +9180,7 @@ async function renderNeighborhoodPage(slug, env, request) {
     rows.length ? `<ul class="ent-list">${rows.map(fn).join("")}</ul>` : `<p style="color:var(--text-muted);">${empty}</p>`;
   const viewAll = (href, label) => `<p style="margin:0.75rem 0 0;font-size:0.85rem;"><a class="ent-link" href="${href}">${label} &rarr;</a></p>`;
 
+  const watchlistTurnstileKey = turnstileEnabled(env) ? String(env.TURNSTILE_SITE_KEY || "") : "";
   const body = `
     ${entBreadcrumb([{ label: "Home", href: "/" }, { label: "Neighborhoods", href: "/neighborhoods" }, { label: nb.name }])}
     <div class="ent-hero">
@@ -8688,7 +9214,13 @@ async function renderNeighborhoodPage(slug, env, request) {
         </div>` : ""}
       </div>
       <div>
-        ${renderAlertCta({ permits: recentPermits, subject: nb.name })}
+        ${renderWatchlistCard({
+          entityType: "neighborhood",
+          entityValue: nb.slug || slug,
+          entityLabel: nb.name,
+          permits: recentPermits,
+          turnstileSiteKey: watchlistTurnstileKey,
+        })}
         <div class="bs-card">
           <h3>Top contractors</h3>
           ${listOrEmpty(
@@ -8718,6 +9250,8 @@ async function renderNeighborhoodPage(slug, env, request) {
       canonical,
       jsonLd,
       noindex,
+      includeWatchlistScript: true,
+      hasTurnstile: Boolean(watchlistTurnstileKey),
       body: `${body}${renderDataTrustNote(latestActivity, "Neighborhood totals aggregate public permit records and do not represent completed projects or housing units.", "entity")}`,
     }),
     { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600" } },
@@ -8869,6 +9403,7 @@ async function renderOrgContractorPage(slug, env, request) {
   const listOrEmpty = (rows, fn, empty) =>
     rows.length ? `<ul class="ent-list">${rows.map(fn).join("")}</ul>` : `<p style="color:var(--text-muted);">${empty}</p>`;
 
+  const watchlistTurnstileKey = turnstileEnabled(env) ? String(env.TURNSTILE_SITE_KEY || "") : "";
   const body = `
     ${entBreadcrumb([{ label: "Home", href: "/" }, parent, { label: name }])}
     <div class="ent-hero">
@@ -8899,7 +9434,13 @@ async function renderOrgContractorPage(slug, env, request) {
         </div>` : ""}
       </div>
       <div>
-        ${renderAlertCta({ permits, subject: name })}
+        ${renderWatchlistCard({
+          entityType: "contractor",
+          entityValue: org.slug || slug,
+          entityLabel: name,
+          permits,
+          turnstileSiteKey: watchlistTurnstileKey,
+        })}
         <div class="bs-card">
           <h3>Addresses worked on</h3>
           ${listOrEmpty(
@@ -8928,6 +9469,8 @@ async function renderOrgContractorPage(slug, env, request) {
       jsonLd,
       noindex,
       ogType: "profile",
+      includeWatchlistScript: true,
+      hasTurnstile: Boolean(watchlistTurnstileKey),
       body: `${body}${renderDataTrustNote(latestActivity, "Participant matching follows names in public permit records and may combine or separate similarly named entities.", "entity")}`,
     }),
     { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600" } },
@@ -9102,6 +9645,12 @@ export async function runScheduledIngest(env, options = {}) {
       // already logged by runLoggedEntityGraphRebuild
     }
     const alertDelivery = await sendPendingPermitAlerts(env);
+    let watchlistDelivery = { sent: 0, failed: 0, skipped: 0 };
+    try {
+      watchlistDelivery = await sendPendingWatchlistDigests(env);
+    } catch (error) {
+      console.warn("Watchlist digest delivery failed:", error?.message || error);
+    }
 
     const summary = {
       added: totals.added,
@@ -9114,6 +9663,7 @@ export async function runScheduledIngest(env, options = {}) {
       sweep: sweep ? { pages: sweep.pages, complete: !sweep.cursor } : null,
       unknown_statuses: Object.fromEntries(totals.unknownStatuses),
       alerts_sent: alertDelivery.sent,
+      watchlist_digests_sent: watchlistDelivery.sent,
       entity_graph: graph ? { ok: graph.ok, unlinked: graph.unlinked } : { ok: false, error: true },
     };
     console.log(`Scheduled ingest complete: ${JSON.stringify(summary)}`);
@@ -9566,12 +10116,19 @@ function normalizeEnrichmentItem(item) {
     permit_number: item.permit_number,
     contractor_name: contractorName ? String(contractorName).trim() : "",
     contractor_license: contractorLicense ? String(contractorLicense).trim() : "",
-    contractor_license_status: item.contractor_license_status || licenseLookup.licensestatusdesc || "",
+    contractor_license_status:
+      item.contractor_license_status || licenseLookup.licensestatusdesc || licenseLookup.contractorlicensestatus || "",
     contractor_ubi: item.contractor_ubi || licenseLookup.ubi || "",
     contractor_insurance_amount: intOrNull(item.contractor_insurance_amount || licenseLookup.insuranceamt),
     contractor_insurance_expires_date: dateOrNull(
       item.contractor_insurance_expires_date || licenseLookup.expirationdate,
     ),
+    contractor_phone: cleanFeedText(item.contractor_phone || licenseLookup.phonenumber),
+    contractor_address: cleanFeedText(item.contractor_address),
+    contractor_specialty: cleanFeedText(item.contractor_specialty || licenseLookup.specialtycode1desc),
+    contractor_specialties: cleanFeedText(item.contractor_specialties),
+    contractor_years_active: intOrNull(item.contractor_years_active),
+    contractor_bonding_capacity: cleanFeedText(item.contractor_bonding_capacity),
     permit_detail_url: item.permit_detail_url || item.detail_url || null,
     work_performed_by:
       item.work_performed_by ||
@@ -9631,9 +10188,15 @@ async function ingestPermitEnrichmentBatch(request, env) {
       contractorCandidates.set(slug, {
         slug,
         name: item.contractor_name,
+        specialty: item.contractor_specialty || null,
+        specialties: item.contractor_specialties || null,
         license_number: item.contractor_license || null,
         license_status: item.contractor_license_status || null,
         ubi: item.contractor_ubi || null,
+        phone: item.contractor_phone || null,
+        address: item.contractor_address || null,
+        years_active: item.contractor_years_active,
+        bonding_capacity: item.contractor_bonding_capacity || null,
         insurance_amount: item.contractor_insurance_amount,
         insurance_expires_date: item.contractor_insurance_expires_date,
       });
@@ -9642,14 +10205,28 @@ async function ingestPermitEnrichmentBatch(request, env) {
     const contractorStatements = [...contractorCandidates.values()].map((contractor) =>
       env.DB.prepare(
         `
-        INSERT INTO contractors (name, slug, specialty, license_number, license_status, ubi, insurance_amount, insurance_expires_date)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO contractors (
+          name, slug, specialty, license_number, license_status, ubi,
+          insurance_amount, insurance_expires_date, specialties, phone, address,
+          years_active, bonding_capacity
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
           name = excluded.name,
-          specialty = COALESCE(contractors.specialty, excluded.specialty),
+          specialty = CASE
+            WHEN excluded.specialty IS NOT NULL AND excluded.specialty != ''
+              AND (contractors.specialty IS NULL OR contractors.specialty = '' OR contractors.specialty = 'General Contractor')
+              THEN excluded.specialty
+            ELSE COALESCE(contractors.specialty, excluded.specialty)
+          END,
+          specialties = COALESCE(excluded.specialties, contractors.specialties),
           license_number = COALESCE(excluded.license_number, contractors.license_number),
           license_status = COALESCE(excluded.license_status, contractors.license_status),
           ubi = COALESCE(excluded.ubi, contractors.ubi),
+          phone = COALESCE(excluded.phone, contractors.phone),
+          address = COALESCE(excluded.address, contractors.address),
+          years_active = COALESCE(excluded.years_active, contractors.years_active),
+          bonding_capacity = COALESCE(excluded.bonding_capacity, contractors.bonding_capacity),
           insurance_amount = COALESCE(excluded.insurance_amount, contractors.insurance_amount),
           insurance_expires_date = COALESCE(excluded.insurance_expires_date, contractors.insurance_expires_date),
           updated_at = CURRENT_TIMESTAMP
@@ -9657,12 +10234,17 @@ async function ingestPermitEnrichmentBatch(request, env) {
       ).bind(
         contractor.name,
         contractor.slug,
-        "General Contractor",
+        contractor.specialty || "General Contractor",
         contractor.license_number,
         contractor.license_status,
         contractor.ubi,
         contractor.insurance_amount,
         contractor.insurance_expires_date,
+        contractor.specialties,
+        contractor.phone,
+        contractor.address,
+        contractor.years_active,
+        contractor.bonding_capacity,
       ),
     );
 
@@ -9815,33 +10397,85 @@ async function ingestContractor(request, env) {
 }
 
 async function ingestContractorBatch(request, env) {
-  const { items } = await request.json();
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return new Response(JSON.stringify({ error: "Invalid JSON" }), {
+      status: 400,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
+  const { items } = body || {};
 
   if (!Array.isArray(items)) {
-    return new Response(JSON.stringify({ error: "items must be an array" }), { status: 400 });
+    return new Response(JSON.stringify({ error: "items must be an array" }), {
+      status: 400,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
   }
 
   const statements = [];
   for (const item of items) {
+    const name = cleanFeedText(item?.name);
+    const slug = cleanFeedText(item?.slug) || (name ? slugify(name) : null);
+    if (!name || !slug) continue;
     statements.push(
       env.DB.prepare(
         `
-        INSERT INTO contractors (name, slug, specialty, license_number, years_active)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO contractors (
+          name, slug, specialty, specialties, license_number, license_status, ubi,
+          years_active, phone, email, website, address, bonding_capacity,
+          insurance_amount, insurance_expires_date
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
-          name = excluded.name,
-          specialty = excluded.specialty,
+          name = COALESCE(excluded.name, contractors.name),
+          specialty = CASE
+            WHEN excluded.specialty IS NOT NULL AND excluded.specialty != ''
+              AND (contractors.specialty IS NULL OR contractors.specialty = '' OR contractors.specialty = 'General Contractor')
+              THEN excluded.specialty
+            ELSE COALESCE(contractors.specialty, excluded.specialty)
+          END,
+          specialties = COALESCE(excluded.specialties, contractors.specialties),
           license_number = COALESCE(excluded.license_number, contractors.license_number),
+          license_status = COALESCE(excluded.license_status, contractors.license_status),
+          ubi = COALESCE(excluded.ubi, contractors.ubi),
           years_active = COALESCE(excluded.years_active, contractors.years_active),
+          phone = COALESCE(excluded.phone, contractors.phone),
+          email = COALESCE(excluded.email, contractors.email),
+          website = COALESCE(excluded.website, contractors.website),
+          address = COALESCE(excluded.address, contractors.address),
+          bonding_capacity = COALESCE(excluded.bonding_capacity, contractors.bonding_capacity),
+          insurance_amount = COALESCE(excluded.insurance_amount, contractors.insurance_amount),
+          insurance_expires_date = COALESCE(excluded.insurance_expires_date, contractors.insurance_expires_date),
           updated_at = CURRENT_TIMESTAMP
       `,
-      ).bind(item.name, item.slug, item.specialty || null, item.license_number || null, item.years_active || null),
+      ).bind(
+        name,
+        slug,
+        cleanFeedText(item.specialty),
+        cleanFeedText(item.specialties),
+        cleanFeedText(item.license_number),
+        cleanFeedText(item.license_status),
+        cleanFeedText(item.ubi),
+        intOrNull(item.years_active),
+        cleanFeedText(item.phone),
+        cleanFeedText(item.email),
+        cleanFeedText(item.website),
+        cleanFeedText(item.address),
+        cleanFeedText(item.bonding_capacity),
+        intOrNull(item.insurance_amount),
+        dateOrNull(item.insurance_expires_date),
+      ),
     );
   }
 
-  await env.DB.batch(statements);
+  for (let i = 0; i < statements.length; i += 100) {
+    await env.DB.batch(statements.slice(i, i + 100));
+  }
 
-  return new Response(JSON.stringify({ processed: items.length }), {
+  return new Response(JSON.stringify({ processed: statements.length }), {
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
 }
@@ -10388,6 +11022,7 @@ Disallow: /api/admin/
 Disallow: /ingest/
 Disallow: /leads
 Disallow: /alerts/
+Disallow: /watchlists/
 
 ${scraperBlocks}
 
