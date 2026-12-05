@@ -72,7 +72,8 @@ The database is `buildingseattle`. Run commands from a checkout of
    npx wrangler d1 migrations apply buildingseattle --remote
    # d. Verify: expect 0000_baseline.sql, 0001_hot_query_indexes.sql,
    #    0002_security_hardening.sql, 0003_permit_feed_fields.sql,
-   #    0004_permit_list_id_tiebreak.sql and 0005_watchlist_verification.sql, in that order
+   #    0004_permit_list_id_tiebreak.sql, 0005_watchlist_verification.sql and
+   #    0006_watchlist_delivery_log.sql, in that order
    npx wrangler d1 execute buildingseattle --remote --command "SELECT name, applied_at FROM d1_migrations ORDER BY id"
    ```
    If step b lists `0000_baseline.sql`, stop: step a did not take.

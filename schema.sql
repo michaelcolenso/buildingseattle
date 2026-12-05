@@ -474,3 +474,15 @@ CREATE INDEX IF NOT EXISTS idx_permits_issued_date_id ON permits(issued_date DES
 CREATE INDEX IF NOT EXISTS idx_permits_type_issued_date_id ON permits(type, issued_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_permits_neighborhood_issued_date_id ON permits(neighborhood, issued_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_permits_status_issued_date_id ON permits(status, issued_date DESC, id DESC);
+
+-- Watchlist delivery log (migrations/0006_watchlist_delivery_log.sql).
+ALTER TABLE watchlists ADD COLUMN baseline_permit_id INTEGER;
+ALTER TABLE watchlists ADD COLUMN last_checked_at DATETIME;
+CREATE TABLE IF NOT EXISTS watchlist_deliveries (
+    watchlist_id INTEGER NOT NULL,
+    permit_id INTEGER NOT NULL,
+    sent_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (watchlist_id, permit_id)
+);
+CREATE INDEX IF NOT EXISTS idx_watchlists_last_checked
+  ON watchlists(status, last_checked_at, id);

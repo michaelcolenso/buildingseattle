@@ -2637,6 +2637,8 @@ async function handleWatchlistConfirmation(request, env) {
       confirmed_at = datetime('now'),
       unsubscribed_at = NULL,
       last_notified_permit_id = COALESCE((SELECT MAX(id) FROM permits), 0),
+      baseline_permit_id = COALESCE((SELECT MAX(id) FROM permits), 0),
+      last_checked_at = NULL,
       updated_at = datetime('now')
     WHERE id = ? AND status = 'pending' AND confirmation_token_hash = ?
   `)
@@ -2723,8 +2725,17 @@ async function handleWatchlistUnsubscribe(request, env) {
   );
 }
 
+// Permits after the subscription baseline that this watchlist has not been sent yet,
+// oldest first, so a capped digest leaves the newest for the next run instead of
+// skipping the oldest. The delivery log (not an id watermark) decides what was sent,
+// so an older permit that gains a matching link later is still delivered.
 async function findNewWatchlistPermits(env, watchlist) {
-  const afterId = Number(watchlist.last_notified_permit_id) || 0;
+  const baselineId = Number(watchlist.baseline_permit_id ?? watchlist.last_notified_permit_id) || 0;
+  const unsent = `
+        AND NOT EXISTS (
+          SELECT 1 FROM watchlist_deliveries wd
+          WHERE wd.watchlist_id = ? AND wd.permit_id = p.id
+        )`;
   if (watchlist.entity_type === "contractor") {
     const { results } = await env.DB.prepare(`
       SELECT DISTINCT p.id, p.permit_number, p.address, p.type, p.value, p.status
@@ -2738,11 +2749,11 @@ async function findNewWatchlistPermits(env, watchlist) {
             JOIN people_orgs po ON po.id = pp.people_org_id
             WHERE po.slug = ?
           )
-        )
-      ORDER BY p.id DESC
+        )${unsent}
+      ORDER BY p.id ASC
       LIMIT ${WATCHLIST_PERMITS_PER_DIGEST}
     `)
-      .bind(afterId, watchlist.entity_value, watchlist.entity_value)
+      .bind(baselineId, watchlist.entity_value, watchlist.entity_value, watchlist.id)
       .all();
     return results || [];
   }
@@ -2761,11 +2772,11 @@ async function findNewWatchlistPermits(env, watchlist) {
           OR lower(trim(p.neighborhood)) = (
             SELECT lower(trim(name)) FROM neighborhoods WHERE slug = ?
           )
-        )
-      ORDER BY p.id DESC
+        )${unsent}
+      ORDER BY p.id ASC
       LIMIT ${WATCHLIST_PERMITS_PER_DIGEST}
     `)
-      .bind(afterId, watchlist.entity_value, watchlist.entity_value)
+      .bind(baselineId, watchlist.entity_value, watchlist.entity_value, watchlist.id)
       .all();
     return results || [];
   }
@@ -2774,11 +2785,11 @@ async function findNewWatchlistPermits(env, watchlist) {
       SELECT p.id, p.permit_number, p.address, p.type, p.value, p.status
       FROM permits p
       JOIN addresses a ON a.id = p.address_id
-      WHERE p.id > ? AND a.slug = ?
-      ORDER BY p.id DESC
+      WHERE p.id > ? AND a.slug = ?${unsent}
+      ORDER BY p.id ASC
       LIMIT ${WATCHLIST_PERMITS_PER_DIGEST}
     `)
-      .bind(afterId, watchlist.entity_value)
+      .bind(baselineId, watchlist.entity_value, watchlist.id)
       .all();
     return results || [];
   }
@@ -2794,13 +2805,13 @@ export async function sendPendingWatchlistDigests(env) {
   let rows;
   try {
     const res = await env.DB.prepare(`
-      SELECT id, email, entity_type, entity_value, entity_label, unsubscribe_token, last_notified_permit_id
+      SELECT id, email, entity_type, entity_value, entity_label, unsubscribe_token, last_notified_permit_id, baseline_permit_id
       FROM watchlists w
       WHERE w.status = 'active'
         AND w.confirmed_at IS NOT NULL
         AND w.unsubscribe_token IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM alert_email_suppressions x WHERE x.email = lower(w.email))
-      ORDER BY w.id ASC
+      ORDER BY w.last_checked_at IS NOT NULL, w.last_checked_at ASC, w.id ASC
       LIMIT ${WATCHLIST_SEND_BATCH_LIMIT}
     `).all();
     rows = res?.results || [];
@@ -2812,7 +2823,9 @@ export async function sendPendingWatchlistDigests(env) {
   let sent = 0;
   let failed = 0;
   let skipped = 0;
+  const checkedIds = [];
   for (const watchlist of rows) {
+    checkedIds.push(watchlist.id);
     const permits = await findNewWatchlistPermits(env, watchlist);
     if (!permits.length) {
       skipped++;
@@ -2858,7 +2871,27 @@ export async function sendPendingWatchlistDigests(env) {
     `)
       .bind(maxPermitId, watchlist.id)
       .run();
+    try {
+      await env.DB.batch(
+        permits.map((p) =>
+          env.DB.prepare("INSERT OR IGNORE INTO watchlist_deliveries (watchlist_id, permit_id) VALUES (?, ?)").bind(watchlist.id, p.id),
+        ),
+      );
+    } catch (error) {
+      console.error(`Watchlist delivery log write failed for watchlist ${watchlist.id}:`, error);
+    }
     sent++;
+  }
+
+  // Rotate: every watchlist looked at this run goes to the back of the queue,
+  // so more than WATCHLIST_SEND_BATCH_LIMIT watchlists all get turns.
+  for (let i = 0; i < checkedIds.length; i += 90) {
+    const chunk = checkedIds.slice(i, i + 90);
+    await env.DB.prepare(
+      `UPDATE watchlists SET last_checked_at = datetime('now') WHERE id IN (${chunk.map(() => "?").join(", ")})`,
+    )
+      .bind(...chunk)
+      .run();
   }
 
   return { sent, failed, skipped };
