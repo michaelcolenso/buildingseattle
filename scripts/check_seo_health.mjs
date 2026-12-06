@@ -29,12 +29,16 @@ const REQUIRED_HOME_LINKS = [
 ];
 // Path probed to prove the shared not-found template stays a real 404.
 const NOT_FOUND_PROBE_PATH = "/seo-monitor-404-probe";
-const FILTER_POLICY_PATHS = [
+// Every parameter here must be one the hub reads (edge_cache.js
+// HTML_CACHE_QUERY_PARAMS): an unread parameter is dropped from the edge cache
+// key, so the URL is served the warm unfiltered page, which is indexable and
+// canonical to the hub. /neighborhoods has no activity filter; it sorts.
+export const FILTER_POLICY_PATHS = [
   "/contractors?activity=active", "/contractors?permit_type=construction", "/contractors?min_value=1000000",
   "/contractors?neighborhood=capitol-hill", "/projects?view=recent", "/projects?view=active",
   "/addresses?min_permits=5", "/addresses?activity=recent90", "/addresses?activity=recent365",
   "/addresses?min_value=1000000",
-  "/neighborhoods?activity=recent",
+  "/neighborhoods?sort=recent",
 ];
 // [path, expected width, expected height] for every binary image route worker.js serves.
 const IMAGE_ASSETS = [
@@ -257,14 +261,15 @@ export function expectedSchemaType(pathname) {
 // Maximum <title> length per route. Google truncates around 60 characters, so
 // dynamic templates must spend their budget on the address/record rather than
 // pushing the brand suffix out of the SERP snippet. Permit pages intentionally
-// allow a longer title so the brand suffix always survives.
+// allow a longer title so the brand suffix and the permit number always
+// survive; this equals PERMIT_TITLE_MAX in worker.js (tests/seo_health.test.js).
 export function titleBudget(pathname) {
   if (pathname === "/") return 62;
   if (pathname.startsWith("/address/")) return 62;
   if (pathname.startsWith("/neighborhood/")) return 70;
   if (pathname.startsWith("/project/")) return 70;
   if (pathname.startsWith("/contractor/")) return 70;
-  if (pathname.startsWith("/permits/")) return 92;
+  if (pathname.startsWith("/permits/")) return 100;
   return 70;
 }
 
