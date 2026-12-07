@@ -136,6 +136,7 @@ test("watchlist double opt-in, scanner-safe confirm/unsubscribe, rate limit, and
     const activeRow = db.prepare("SELECT status, last_notified_permit_id, unsubscribe_token FROM watchlists WHERE email = 'builder@example.com'").get();
     assert.equal(activeRow.status, "active");
     assert.equal(activeRow.last_notified_permit_id, 1);
+    assert.equal(db.prepare("SELECT baseline_permit_id FROM watchlists WHERE email = 'builder@example.com'").get().baseline_permit_id, 1);
 
     // GET /watchlists/unsubscribe does not mutate state; POST with scope=all suppresses future signups.
     const getUnsub = await fetch(`/watchlists/unsubscribe?token=${encodeURIComponent(activeRow.unsubscribe_token)}`);
@@ -229,6 +230,98 @@ test("sendPendingWatchlistDigests notifies contractor (curated + org), neighborh
     assert.equal(secondRun.sent, 0);
     assert.equal(secondRun.skipped, 4);
     assert.equal(sentEmails.length, 4);
+  } finally {
+    db.close();
+  }
+});
+
+// Active, confirmed watchlist rows inserted directly (as after a confirm with MAX(permits.id) = 1).
+function addConfirmedWatchlists(db, rows) {
+  const insert = db.prepare(`
+    INSERT INTO watchlists (email, company, interest, entity_type, entity_value, entity_label, status, confirmed_at, unsubscribe_token, last_notified_permit_id, baseline_permit_id)
+    VALUES (?, '', 'watchlist', ?, ?, ?, 'active', datetime('now'), ?, 1, 1)
+  `);
+  rows.forEach(([email, type, value], i) => insert.run(email, type, value, value, `tok-${i}-${email}`));
+}
+
+const permitNumbers = (email) => [...new Set([...email.text.matchAll(/P-\d+/g)].map((m) => m[0]))];
+
+test("a digest capped at 25 permits delivers the rest on the next run instead of skipping them", async () => {
+  const { db, env, sentEmails } = fixture();
+  try {
+    addConfirmedWatchlists(db, [["c@example.com", "contractor", "cascade-builders-llc"]]);
+    const insert = db.prepare(`
+      INSERT INTO permits (id, permit_number, contractor_id, address_id, address, type, value, status)
+      VALUES (?, ?, 1, 1, '100 MAIN ST, SEATTLE, WA', 'residential', 1000, 'new')
+    `);
+    for (let id = 2; id <= 31; id++) insert.run(id, `P-${id}`);
+
+    const first = await sendPendingWatchlistDigests(env);
+    assert.equal(first.sent, 1);
+    const firstBatch = new Set(permitNumbers(sentEmails[0]));
+    assert.equal(firstBatch.size, 25);
+    assert.ok(firstBatch.has("P-2"), "oldest unsent permit goes first");
+
+    const second = await sendPendingWatchlistDigests(env);
+    assert.equal(second.sent, 1);
+    const secondBatch = new Set(permitNumbers(sentEmails[1]));
+    assert.equal(secondBatch.size, 5);
+    for (let id = 2; id <= 31; id++) {
+      assert.ok(firstBatch.has(`P-${id}`) !== secondBatch.has(`P-${id}`), `P-${id} sent exactly once`);
+    }
+
+    const third = await sendPendingWatchlistDigests(env);
+    assert.equal(third.sent, 0);
+    assert.equal(third.skipped, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("more watchlists than one batch all get turns across runs", async () => {
+  const { db, env, sentEmails } = fixture();
+  try {
+    const rows = [];
+    for (let i = 0; i < 505; i++) rows.push([`w${i}@example.com`, "contractor", "cascade-builders-llc"]);
+    addConfirmedWatchlists(db, rows);
+    db.exec(`
+      INSERT INTO permits (id, permit_number, contractor_id, address_id, address, type, value, status)
+      VALUES (2, 'P-2', 1, 1, '100 MAIN ST, SEATTLE, WA', 'residential', 1000, 'new')
+    `);
+
+    const first = await sendPendingWatchlistDigests(env);
+    assert.equal(first.sent, 500);
+    const second = await sendPendingWatchlistDigests(env);
+    assert.equal(second.sent, 5, "the 5 watchlists past the first 500 are reached on the next run");
+    assert.equal(new Set(sentEmails.map((m) => m.to)).size, 505);
+    assert.equal(sentEmails.length, 505);
+  } finally {
+    db.close();
+  }
+});
+
+test("an older permit that gains a contractor link after a newer one was sent is still delivered", async () => {
+  const { db, env, sentEmails } = fixture();
+  try {
+    addConfirmedWatchlists(db, [["c@example.com", "contractor", "cascade-builders-llc"]]);
+    // Permit 2 arrives without a contractor; permit 3 arrives linked and is sent.
+    db.exec(`
+      INSERT INTO permits (id, permit_number, contractor_id, address_id, address, type, value, status)
+      VALUES (2, 'P-2', NULL, 1, '100 MAIN ST, SEATTLE, WA', 'residential', 1000, 'new'),
+             (3, 'P-3', 1, 1, '100 MAIN ST, SEATTLE, WA', 'residential', 1000, 'new');
+    `);
+    assert.equal((await sendPendingWatchlistDigests(env)).sent, 1);
+    assert.deepEqual(permitNumbers(sentEmails[0]), ["P-3"]);
+
+    // Enrichment links permit 2 to the contractor later.
+    db.exec("UPDATE permits SET contractor_id = 1 WHERE id = 2");
+    assert.equal((await sendPendingWatchlistDigests(env)).sent, 1);
+    assert.deepEqual(permitNumbers(sentEmails[1]), ["P-2"]);
+
+    // Nothing is sent twice, and permits from before the subscription are never sent.
+    const again = await sendPendingWatchlistDigests(env);
+    assert.equal(again.sent, 0);
+    assert.ok(!sentEmails.some((m) => permitNumbers(m).includes("P-INIT-1")));
   } finally {
     db.close();
   }
