@@ -16,6 +16,8 @@
 //   PAGE_VIEW_RETENTION_DAYS in bounded batches (`prunePageViews`).
 // Human traffic is also measured, cookieless, by Cloudflare Web Analytics.
 
+import { logError, logInfo } from "./log.js";
+
 export const PAGE_VIEW_RETENTION_DAYS = 90;
 // Must match the second entry of [triggers] crons in wrangler.toml
 // (tests/page_views.test.js checks). 09:30 UTC is 01:30/02:30 in Seattle.
@@ -170,12 +172,15 @@ export async function runPageViewRetention(env, options = {}) {
   if (!env?.DB) return null;
   try {
     const outcome = await prunePageViews(env.DB, options);
-    console.log(
-      `page_views retention: deleted ${outcome.deleted} rows older than ${outcome.cutoff} in ${outcome.batches} batch(es)${outcome.complete ? "" : "; more remain for the next run"}`,
-    );
+    logInfo("page_views_retention", {
+      deleted: outcome.deleted,
+      cutoff: outcome.cutoff,
+      batches: outcome.batches,
+      complete: outcome.complete,
+    });
     return outcome;
   } catch (error) {
-    console.error("page_views retention failed:", error);
+    logError("page_views_retention_failed", error);
     return null;
   }
 }

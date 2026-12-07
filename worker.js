@@ -52,12 +52,14 @@ import {
   developmentSiteJoin, developmentSiteColumns, withDevelopmentSiteFields,
   ingestDevelopmentSites, getDevelopmentSiteGeometry, renderDevelopmentSiteCard, DEVELOPMENT_SITE_SCHEMA, DEVELOPMENT_SITE_FIELDS, developmentSitesArePublic,
 } from "./development_sites.js";
+import { errorMessage as formatErrorMessage, logError, logInfo, logWarn } from "./log.js";
 import {
   ALERT_CONFIRMATION_TTL_DAYS, ALERT_EMAIL_DAILY_LIMIT, ALERT_IP_HOURLY_LIMIT, ALERT_RESEND_COOLDOWN_MINUTES,
   ALERT_SEND_BATCH_LIMIT, ANON_API_MAX_PAGE, FILTER_PARAM_MAX_LENGTH, LEAD_IP_HOURLY_LIMIT, LEAD_TEXT_MAX_LENGTH,
   PERMIT_NUMBER_MAX_LENGTH, SEARCH_QUERY_MAX_LENGTH, THEME_BOOT_SCRIPT_SHA256,
   apiLimits, checkRateLimit, clientIp, isCrossSiteRequest, isJsonContentType, parseIntegerParam,
-  rateLimitKey, resolveApiAccess, slimContractorRow, slimPermitRow, timingSafeEqualString, turnstileEnabled, verifyTurnstile,
+  pruneRateLimits, rateLimitKey, readLimitedText, resolveApiAccess, slimContractorRow, slimPermitRow,
+  timingSafeEqualString, turnstileEnabled, verifyTurnstile,
 } from "./security.js";
 import {
   cacheControlForbidsStore, dataDay, edgeCacheControl, hardenAdminResponse, htmlCacheKeyUrl, htmlCacheVersion,
@@ -117,7 +119,7 @@ function cspHeaderName(env) {
 // application/reports+json). Log a trimmed line for Workers Logs and answer
 // 204; never store anything.
 async function handleCspReport(request) {
-  const text = (await request.text().catch(() => "")).slice(0, 8192);
+  const { text } = await readLimitedText(request, 8192, { truncate: true }).catch(() => ({ text: "" }));
   let report = null;
   try {
     const parsed = JSON.parse(text);
@@ -127,12 +129,12 @@ async function handleCspReport(request) {
   }
   if (report && typeof report === "object") {
     const field = (...names) => String(names.map((name) => report[name]).find(Boolean) || "").slice(0, 200);
-    console.warn(`CSP violation: ${JSON.stringify({
+    logWarn("csp_violation", {
       directive: field("effective-directive", "effectiveDirective", "violated-directive"),
       blocked: field("blocked-uri", "blockedURL"),
       page: field("document-uri", "documentURL"),
       source: field("source-file", "sourceFile"),
-    })}`);
+    });
   }
   return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
 }
@@ -279,7 +281,7 @@ export default {
       }
 
       if (path === "/leads" && request.method === "POST") {
-        return secure(await handleLeadCapture(request, env));
+        return secure(await handleLeadCapture(request, env, ctx));
       }
 
       if (path === "/leads/batch" && request.method === "POST") {
@@ -291,7 +293,7 @@ export default {
       }
 
       if (path === "/alerts/subscribe" && request.method === "POST") {
-        return secure(await handleAlertSubscription(request, env));
+        return secure(await handleAlertSubscription(request, env, ctx));
       }
 
       if (path === "/alerts/confirm" && (request.method === "GET" || request.method === "POST")) {
@@ -303,7 +305,7 @@ export default {
       }
 
       if (path === "/watchlists/subscribe" && request.method === "POST") {
-        return secure(await handleWatchlistSubscription(request, env));
+        return secure(await handleWatchlistSubscription(request, env, ctx));
       }
 
       if (path === "/watchlists/confirm" && (request.method === "GET" || request.method === "POST")) {
@@ -465,7 +467,7 @@ export default {
         try {
           return secure(await renderBasisResetPage(env));
         } catch (error) {
-          console.error("basis-reset render failed:", error);
+          logError("basis_reset_render_failed", error);
           return secure(renderBasisResetUnavailable());
         }
       }
@@ -722,7 +724,7 @@ export default {
   // one, or a manual run without a cron) is the ingest.
   async scheduled(event, env, ctx) {
     if (event?.cron === PAGE_VIEW_RETENTION_CRON) {
-      ctx.waitUntil(runPageViewRetention(env));
+      ctx.waitUntil(Promise.all([runPageViewRetention(env), pruneRateLimits(env)]));
       return;
     }
     ctx.waitUntil(runScheduledIngest(env));
@@ -811,7 +813,7 @@ async function allowPublicApiRequest(request, env, access) {
     const { success } = await binding.limit({ key });
     return Boolean(success);
   } catch (error) {
-    console.warn("API rate limiter failed open:", error?.message || error);
+    logWarn("api_rate_limiter_failed_open", { error: formatErrorMessage(error) });
     return true;
   }
 }
@@ -821,7 +823,7 @@ function renderUnhandledError(error, path) {
   if (error instanceof URIError) {
     return badRequestResponse(path);
   }
-  console.error(`Worker error on ${path}:`, error?.stack || error);
+  logError("worker_unhandled_error", error, { path });
   const json = path.startsWith("/api/") || path === "/mcp" || path.startsWith("/ingest/") || path.startsWith("/admin");
   return new Response(json ? JSON.stringify({ error: "Internal Server Error" }) : "Internal Server Error", {
     status: 500,
@@ -1085,7 +1087,7 @@ function unauthorizedResponse(message, status = 401) {
   });
 }
 
-const ACCESS_CERTS_CACHE = { fetchedAt: 0, keys: null, promise: null, forcedRefreshAt: 0 };
+const ACCESS_CERTS_CACHE = { domain: "", fetchedAt: 0, keys: null, forcedRefreshAt: 0 };
 const ACCESS_CERTS_TTL_MS = 60 * 60 * 1000;
 // An unknown `kid` may force a certs refetch at most this often, so forged
 // JWT headers cannot turn every request into an outbound fetch.
@@ -1105,32 +1107,31 @@ function base64UrlBytes(value) {
   return bytes;
 }
 
-async function fetchAccessCertKeys(env) {
+async function fetchAccessCertKeys(env, { forceRefresh = false } = {}) {
   const teamDomain = String(env.CF_ACCESS_TEAM_DOMAIN || "").trim();
   if (!teamDomain) return null;
-  if (ACCESS_CERTS_CACHE.keys && Date.now() - ACCESS_CERTS_CACHE.fetchedAt < ACCESS_CERTS_TTL_MS) {
+  if (
+    !forceRefresh &&
+    ACCESS_CERTS_CACHE.domain === teamDomain &&
+    ACCESS_CERTS_CACHE.keys &&
+    Date.now() - ACCESS_CERTS_CACHE.fetchedAt < ACCESS_CERTS_TTL_MS
+  ) {
     return ACCESS_CERTS_CACHE.keys;
   }
-  if (!ACCESS_CERTS_CACHE.promise) {
-    ACCESS_CERTS_CACHE.promise = (async () => {
-      try {
-        const response = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`, {
-          headers: { "User-Agent": "BuildingSeattle-Worker" },
-        });
-        if (!response.ok) return null;
-        const data = await response.json();
-        const keys = Array.isArray(data?.keys) ? data.keys : [];
-        ACCESS_CERTS_CACHE.keys = keys;
-        ACCESS_CERTS_CACHE.fetchedAt = Date.now();
-        return keys;
-      } catch {
-        return null;
-      } finally {
-        ACCESS_CERTS_CACHE.promise = null;
-      }
-    })();
+  try {
+    const response = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`, {
+      headers: { "User-Agent": "BuildingSeattle-Worker" },
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const keys = Array.isArray(data?.keys) ? data.keys : [];
+    ACCESS_CERTS_CACHE.domain = teamDomain;
+    ACCESS_CERTS_CACHE.keys = keys;
+    ACCESS_CERTS_CACHE.fetchedAt = Date.now();
+    return keys;
+  } catch {
+    return null;
   }
-  return ACCESS_CERTS_CACHE.promise;
 }
 
 // Verify a Cloudflare Access JWT (RS256) against the team's published signing
@@ -1165,9 +1166,7 @@ async function verifyAccessJwt(token, env) {
   if (!key && Date.now() - ACCESS_CERTS_CACHE.forcedRefreshAt >= ACCESS_CERTS_FORCED_REFRESH_MS) {
     // One stale-cache refresh attempt (rate-limited) before rejecting an unknown key id.
     ACCESS_CERTS_CACHE.forcedRefreshAt = Date.now();
-    ACCESS_CERTS_CACHE.keys = null;
-    ACCESS_CERTS_CACHE.fetchedAt = 0;
-    keys = await fetchAccessCertKeys(env);
+    keys = await fetchAccessCertKeys(env, { forceRefresh: true });
     key = (keys || []).find((candidate) => candidate.kid === header.kid);
   }
   if (!key) return null;
@@ -1390,7 +1389,7 @@ async function dbFirst(env, sql, binds = []) {
     const statement = env.DB.prepare(sql);
     return binds.length ? await statement.bind(...binds).first() : await statement.first();
   } catch (error) {
-    console.warn("Building Seattle homepage query failed:", error?.message || error);
+    logWarn("homepage_query_failed", { kind: "first", error: formatErrorMessage(error) });
     return null;
   }
 }
@@ -1402,7 +1401,7 @@ async function dbAll(env, sql, binds = []) {
     const payload = binds.length ? await statement.bind(...binds).all() : await statement.all();
     return payload?.results || [];
   } catch (error) {
-    console.warn("Building Seattle homepage query failed:", error?.message || error);
+    logWarn("homepage_query_failed", { kind: "all", error: formatErrorMessage(error) });
     return [];
   }
 }
@@ -1808,7 +1807,7 @@ async function handleRoot(request, env) {
 // JSON only, same-site Origin only, then a per-IP throttle: the Workers Rate
 // Limiting binding as a per-minute burst limit when it exists, and the hourly
 // cap in D1 always (checkRateLimit, review S2).
-async function checkPublicFormRequest(request, env, { scope, binding, hourlyLimit }) {
+async function checkPublicFormRequest(request, env, { scope, binding, hourlyLimit, ctx = null }) {
   if (!isJsonContentType(request)) {
     return formJsonResponse({ error: "Content-Type must be application/json" }, 415);
   }
@@ -1820,6 +1819,7 @@ async function checkPublicFormRequest(request, env, { scope, binding, hourlyLimi
     key: await rateLimitKey(`${scope}:ip`, clientIp(request)),
     limit: hourlyLimit,
     windowSeconds: 3600,
+    ctx,
   });
   if (!allowed) return rateLimitedFormResponse(reason, reason === "burst" ? 60 : 3600);
   return null;
@@ -1846,11 +1846,12 @@ async function readJsonObject(request) {
   }
 }
 
-async function handleLeadCapture(request, env) {
+async function handleLeadCapture(request, env, ctx = null) {
   const rejected = await checkPublicFormRequest(request, env, {
     scope: "leads",
     binding: "LEADS_RATE_LIMITER",
     hourlyLimit: LEAD_IP_HOURLY_LIMIT,
+    ctx,
   });
   if (rejected) return rejected;
 
@@ -1968,7 +1969,7 @@ async function handleLeadBatch(request, env) {
 // endpoint must not reveal who watches which permit.
 const ALERT_ACCEPTED = { success: true, status: "pending_confirmation" };
 
-async function handleAlertSubscription(request, env) {
+async function handleAlertSubscription(request, env, ctx = null) {
   if (!env.EMAIL) {
     return formJsonResponse({ error: "Permit alerts are temporarily unavailable" }, 503);
   }
@@ -1977,6 +1978,7 @@ async function handleAlertSubscription(request, env) {
     scope: "alerts",
     binding: "ALERTS_RATE_LIMITER",
     hourlyLimit: ALERT_IP_HOURLY_LIMIT,
+    ctx,
   });
   if (rejected) return rejected;
 
@@ -2047,6 +2049,7 @@ async function handleAlertSubscription(request, env) {
     key: await rateLimitKey("alerts:email", email),
     limit: ALERT_EMAIL_DAILY_LIMIT,
     windowSeconds: 86400,
+    ctx,
   });
   if (!emailCap.allowed) {
     if (emailCap.reason === "unavailable") return rateLimitedFormResponse("unavailable");
@@ -2129,7 +2132,7 @@ async function handleAlertSubscription(request, env) {
     `)
       .bind(email, permitNumber, confirmationTokenHash)
       .run();
-    console.error("Permit alert confirmation email failed:", error);
+    logError("permit_alert_confirmation_email_failed", error, { permit_number: permitNumber });
     return formJsonResponse({ error: "Confirmation email could not be sent" }, 503);
   }
 
@@ -2290,7 +2293,7 @@ async function handleAlertUnsubscribe(request, env) {
 // the next run; a claim stuck in 'sending' for an hour is reclaimable.
 export async function sendPendingPermitAlerts(env) {
   if (!env.EMAIL) {
-    console.warn("Permit alert delivery skipped because the EMAIL binding is unavailable.");
+    logWarn("permit_alert_delivery_skipped", { reason: "email_binding_unavailable" });
     return { sent: 0, failed: 0, skipped: 0 };
   }
 
@@ -2373,7 +2376,7 @@ export async function sendPendingPermitAlerts(env) {
       });
     } catch (error) {
       failed++;
-      console.error(`Permit alert delivery failed for subscription ${change.subscription_id}:`, error);
+      logError("permit_alert_delivery_failed", error, { subscription_id: change.subscription_id });
       await env.DB.prepare(`
         UPDATE permit_alert_deliveries SET status = 'failed'
         WHERE subscription_id = ? AND change_id = ? AND status = 'sending'
@@ -2427,7 +2430,7 @@ async function resolveWatchlistEntity(env, entityType, entityValue) {
   return null;
 }
 
-async function handleWatchlistSubscription(request, env) {
+async function handleWatchlistSubscription(request, env, ctx = null) {
   if (!env.EMAIL) {
     return formJsonResponse({ error: "Watchlists are temporarily unavailable" }, 503);
   }
@@ -2436,6 +2439,7 @@ async function handleWatchlistSubscription(request, env) {
     scope: "alerts",
     binding: "ALERTS_RATE_LIMITER",
     hourlyLimit: ALERT_IP_HOURLY_LIMIT,
+    ctx,
   });
   if (rejected) return rejected;
 
@@ -2496,6 +2500,7 @@ async function handleWatchlistSubscription(request, env) {
     key: await rateLimitKey("alerts:email", email),
     limit: ALERT_EMAIL_DAILY_LIMIT,
     windowSeconds: 86400,
+    ctx,
   });
   if (!emailCap.allowed) {
     if (emailCap.reason === "unavailable") return rateLimitedFormResponse("unavailable");
@@ -2584,7 +2589,7 @@ async function handleWatchlistSubscription(request, env) {
     `)
       .bind(email, entityType, entityValue, confirmationTokenHash)
       .run();
-    console.error("Watchlist confirmation email failed:", error);
+    logError("watchlist_confirmation_email_failed", error, { entity_type: entityType, entity_value: entityValue });
     return formJsonResponse({ error: "Confirmation email could not be sent" }, 503);
   }
 
@@ -2787,7 +2792,7 @@ async function findNewWatchlistPermits(env, watchlist) {
 
 export async function sendPendingWatchlistDigests(env) {
   if (!env.EMAIL) {
-    console.warn("Watchlist digest delivery skipped because the EMAIL binding is unavailable.");
+    logWarn("watchlist_digest_delivery_skipped", { reason: "email_binding_unavailable" });
     return { sent: 0, failed: 0, skipped: 0 };
   }
 
@@ -2805,7 +2810,7 @@ export async function sendPendingWatchlistDigests(env) {
     `).all();
     rows = res?.results || [];
   } catch (error) {
-    console.warn("Watchlist digest query failed:", error?.message || error);
+    logWarn("watchlist_digest_query_failed", { error: formatErrorMessage(error) });
     return { sent: 0, failed: 0, skipped: 0 };
   }
 
@@ -2844,7 +2849,7 @@ export async function sendPendingWatchlistDigests(env) {
       });
     } catch (error) {
       failed++;
-      console.error(`Watchlist digest delivery failed for watchlist ${watchlist.id}:`, error);
+      logError("watchlist_digest_delivery_failed", error, { watchlist_id: watchlist.id });
       continue;
     }
 
@@ -3061,7 +3066,7 @@ async function getRecentStatusChanges(env, limit = 20) {
 
     return results || [];
   } catch (error) {
-    console.warn("Status change feed unavailable:", error.message);
+    logWarn("status_change_feed_unavailable", { error: formatErrorMessage(error) });
     return [];
   }
 }
@@ -4523,7 +4528,7 @@ async function renderContractorPage(slug, env, request) {
   try {
     contractor = await env.DB.prepare("SELECT * FROM contractors WHERE slug = ?").bind(slug).first();
   } catch (error) {
-    console.error("Contractor lookup failed:", error);
+    logError("contractor_lookup_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
 
@@ -4538,7 +4543,7 @@ async function renderContractorPage(slug, env, request) {
   try {
     return await renderCuratedContractorPage(contractor, slug, env, request);
   } catch (error) {
-    console.error("Contractor page read failed:", error);
+    logError("contractor_page_read_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
 }
@@ -5399,11 +5404,11 @@ async function runLoggedEntityGraphRebuild(env, source, { force = false } = {}) 
   try {
     claim = await claimEntityGraphRebuild(env.DB, { source, now: startTime, force });
   } catch (startError) {
-    console.error("Could not record entity graph rebuild start; not running it:", startError);
+    logError("entity_graph_rebuild_start_failed", startError, { source });
     throw new Error(`entity graph rebuild not started: ${String(startError?.message || startError)}`);
   }
   if (claim.locked) {
-    console.warn(`Entity graph rebuild (${source}) skipped: another rebuild is running`);
+    logWarn("entity_graph_rebuild_skipped", { source, reason: "already_running" });
     throw entityGraphRebuildLockedError();
   }
   logId = claim.logId;
@@ -5414,7 +5419,7 @@ async function runLoggedEntityGraphRebuild(env, source, { force = false } = {}) 
     result = await rebuildEntityGraph(env);
   } catch (error) {
     failure = error;
-    console.error("Entity graph rebuild failed:", error);
+    logError("entity_graph_rebuild_failed", error, { source });
   }
   const status = failure ? "error" : result.ok ? "success" : "partial";
   const errorMessage = failure
@@ -5422,7 +5427,7 @@ async function runLoggedEntityGraphRebuild(env, source, { force = false } = {}) 
     : result.ok
       ? null
       : `${result.unlinked} of ${result.expected_linked} permits unlinked from addresses; ${result.project_unlinked} unlinked from projects`;
-  if (status !== "success") console.error(`Entity graph rebuild ${status}: ${errorMessage}`);
+  if (status !== "success") logError("entity_graph_rebuild_incomplete", errorMessage, { source, status });
   const added = result ? result.changes.addresses.added : 0;
   const updated = result ? result.changes.permits_relinked : 0;
   try {
@@ -5444,9 +5449,9 @@ async function runLoggedEntityGraphRebuild(env, source, { force = false } = {}) 
         end_time: new Date(),
       });
     }
-  } catch (logError) {
+  } catch (logErrorObj) {
     // the row stays `running`, which the empty-address guard treats as untrusted
-    console.error("Could not record entity graph rebuild outcome in ingest_logs:", logError);
+    logError("entity_graph_rebuild_log_failed", logErrorObj, { source, status });
   }
   if (failure) throw failure;
   return result;
@@ -6016,7 +6021,7 @@ async function renderEntityHubPage(type, env, request) {
     items = result.results || [];
   } catch (error) {
     // A failed read is "ask again later", never a cached 200 noindex page.
-    console.error(`entity-hub query failed for ${type}:`, error);
+    logError("entity_hub_query_failed", error, { type });
     return renderTemporarilyUnavailable();
   }
   if (items.length === 0) {
@@ -7088,7 +7093,7 @@ async function getAduDaduStats(env) {
       },
     });
   } catch (error) {
-    console.error("ADU tracker query failed:", error);
+    logError("adu_tracker_query_failed", error);
     return new Response(JSON.stringify({ error: "ADU tracker data is temporarily unavailable" }), {
       status: 503,
       headers: {
@@ -7108,7 +7113,7 @@ async function renderAduDaduPage(env) {
   try {
     data = await getAduDaduData(env);
   } catch (error) {
-    console.error("ADU tracker page query failed:", error);
+    logError("adu_tracker_page_query_failed", error);
     const body = `
       ${entBreadcrumb([{ label: "Home", href: "/" }, { label: "Insights", href: "/insights" }, { label: "ADU / DADU" }])}
       <div class="ent-hero">
@@ -7152,7 +7157,7 @@ async function renderAduDaduPage(env) {
   try {
     aduTimeline = await getAduTimeline(env);
   } catch (error) {
-    console.warn("ADU timeline unavailable:", error?.message || error);
+    logWarn("adu_timeline_unavailable", { error: formatErrorMessage(error) });
   }
   const aduTl = aduTimeline || { ADU: null, DADU: null, by_year: [], recent: [] };
   const aduTlHasData = (aduTl.ADU?.issued || 0) > 0 || (aduTl.DADU?.issued || 0) > 0;
@@ -8528,7 +8533,7 @@ async function entityGraphSettled(env, { requireLinked = false } = {}) {
        LEFT JOIN (SELECT status, end_time FROM ingest_logs WHERE run_type = 'entity_graph' ORDER BY id DESC LIMIT 1) AS r ON 1 = 1`,
     ).first();
   } catch (error) {
-    console.error("Entity graph integrity check failed:", error);
+    logError("entity_graph_integrity_check_failed", error);
     return false;
   }
   if (!check) return !requireLinked;
@@ -8570,7 +8575,7 @@ async function renderAddressPage(slug, env, request) {
   try {
     address = (await env.DB.prepare("SELECT * FROM addresses WHERE slug = ?").bind(slug).first()) || null;
   } catch (error) {
-    console.error("Address lookup failed:", error);
+    logError("address_lookup_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
   if (!address) {
@@ -8593,7 +8598,7 @@ async function renderAddressPage(slug, env, request) {
       .all()
       .then((result) => result.results || [])
       .catch((error) => {
-        console.error("Address permit lookup failed:", error);
+        logError("address_permit_lookup_failed", error, { slug });
         permitsFailed = true;
         return [];
       }),
@@ -8884,7 +8889,7 @@ async function renderProjectPage(slug, env, request) {
       ),
     ]);
   } catch (error) {
-    console.error("Project lookup failed:", error);
+    logError("project_lookup_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
   if (permits.length === 0) {
@@ -8905,7 +8910,7 @@ async function renderProjectPage(slug, env, request) {
       const row = await strictFirst(env, `SELECT COUNT(*) AS total FROM permits WHERE address_id = ?`, [project.address_id]);
       addressPermitCount = row ? Number(row.total) : null;
     } catch (error) {
-      console.error("Project address count failed:", error);
+      logError("project_address_count_failed", error, { slug });
       return renderTemporarilyUnavailable();
     }
   }
@@ -9060,7 +9065,7 @@ async function renderNeighborhoodPage(slug, env, request) {
   try {
     nb = await strictFirst(env, "SELECT * FROM neighborhoods WHERE slug = ?", [slug]);
   } catch (error) {
-    console.error("Neighborhood lookup failed:", error);
+    logError("neighborhood_lookup_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
   if (!nb) {
@@ -9120,7 +9125,7 @@ async function renderNeighborhoodPage(slug, env, request) {
       ),
     ]);
   } catch (error) {
-    console.error("Neighborhood permit read failed:", error);
+    logError("neighborhood_permit_read_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
 
@@ -9267,7 +9272,7 @@ async function renderOrgContractorPage(slug, env, request) {
   try {
     org = await strictFirst(env, "SELECT * FROM people_orgs WHERE slug = ?", [slug]);
   } catch (error) {
-    console.error("People/org lookup failed:", error);
+    logError("people_org_lookup_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
   if (!org) {
@@ -9327,7 +9332,7 @@ async function renderOrgContractorPage(slug, env, request) {
       strictFirst(env, ORG_INDEX_POLICY_SQL, [org.id]),
     ]);
   } catch (error) {
-    console.error("People/org permit read failed:", error);
+    logError("people_org_permit_read_failed", error, { slug });
     return renderTemporarilyUnavailable();
   }
   if (permits.length === 0) {
@@ -9610,7 +9615,7 @@ export async function runScheduledIngest(env, options = {}) {
       end_time: new Date(),
     });
     incrementalLogged = true;
-    if (incremental.replace) console.warn(`Scheduled ingest degraded: ${replaceNote}`);
+    if (incremental.replace) logWarn("scheduled_ingest_degraded", { note: replaceNote });
 
     const pagesUsed = newest.pages + incremental.pages + degradedPages;
     let sweep = null;
@@ -9630,7 +9635,7 @@ export async function runScheduledIngest(env, options = {}) {
           end_time: new Date(),
         });
       } catch (error) {
-        console.error("Full sweep failed:", error);
+        logError("full_sweep_failed", error);
         await logFeedRun(env, { run_type: "full_sweep", status: "error", error_message: error.message, start_time: sweepStart, end_time: new Date() });
       }
     }
@@ -9649,7 +9654,7 @@ export async function runScheduledIngest(env, options = {}) {
     try {
       watchlistDelivery = await sendPendingWatchlistDigests(env);
     } catch (error) {
-      console.warn("Watchlist digest delivery failed:", error?.message || error);
+      logWarn("watchlist_digest_delivery_error", { error: formatErrorMessage(error) });
     }
 
     const summary = {
@@ -9666,10 +9671,10 @@ export async function runScheduledIngest(env, options = {}) {
       watchlist_digests_sent: watchlistDelivery.sent,
       entity_graph: graph ? { ok: graph.ok, unlinked: graph.unlinked } : { ok: false, error: true },
     };
-    console.log(`Scheduled ingest complete: ${JSON.stringify(summary)}`);
+    logInfo("scheduled_ingest_complete", summary);
     return summary;
   } catch (error) {
-    console.error("Scheduled ingest failed:", error);
+    logError("scheduled_ingest_failed", error);
     if (!incrementalLogged) {
       await logFeedRun(env, {
         run_type: "scheduled",
@@ -10150,6 +10155,9 @@ function normalizeEnrichmentItem(item) {
   };
 }
 
+const INGEST_ENRICHMENT_BATCH_MAX_ITEMS = 500;
+const INGEST_CONTRACTOR_BATCH_MAX_ITEMS = 500;
+
 async function ingestPermitEnrichmentBatch(request, env) {
   const startTime = new Date();
   let items;
@@ -10168,6 +10176,12 @@ async function ingestPermitEnrichmentBatch(request, env) {
       status: 400,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
+  }
+  if (items.length > INGEST_ENRICHMENT_BATCH_MAX_ITEMS) {
+    return new Response(
+      JSON.stringify({ error: `items must hold at most ${INGEST_ENRICHMENT_BATCH_MAX_ITEMS} items per request` }),
+      { status: 413, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+    );
   }
 
   const normalizedItems = items.map(normalizeEnrichmentItem).filter((item) => item.permit_number);
@@ -10248,10 +10262,10 @@ async function ingestPermitEnrichmentBatch(request, env) {
       ),
     );
 
-    if (contractorStatements.length) {
-      await env.DB.batch(contractorStatements);
-      contractorsUpserted = contractorStatements.length;
+    for (let i = 0; i < contractorStatements.length; i += 100) {
+      await env.DB.batch(contractorStatements.slice(i, i + 100));
     }
+    contractorsUpserted = contractorStatements.length;
 
     const contractorBySlug = new Map();
     const contractorSlugs = [...contractorCandidates.keys()];
@@ -10413,6 +10427,12 @@ async function ingestContractorBatch(request, env) {
       status: 400,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
+  }
+  if (items.length > INGEST_CONTRACTOR_BATCH_MAX_ITEMS) {
+    return new Response(
+      JSON.stringify({ error: `items must hold at most ${INGEST_CONTRACTOR_BATCH_MAX_ITEMS} contractors per request` }),
+      { status: 413, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+    );
   }
 
   const statements = [];
@@ -11324,13 +11344,13 @@ async function renderChildSitemapXml(path, env, request) {
         staticPaths = staticPaths.filter((staticPath) => staticPath !== "/insights/adu-dadu");
       }
     } catch (error) {
-      console.error("ADU sitemap availability query failed:", error);
+      logError("adu_sitemap_availability_query_failed", error);
       staticPaths = staticPaths.filter((staticPath) => staticPath !== "/insights/adu-dadu");
     }
     try {
       if (await hasBasisResetRows(env)) staticPaths = [...staticPaths, "/insights/basis-reset"];
     } catch (error) {
-      console.error("Basis reset sitemap availability query failed:", error);
+      logError("basis_reset_sitemap_availability_query_failed", error);
     }
     const entries = staticPaths.map((staticPath) => ({
       loc: origin + staticPath,

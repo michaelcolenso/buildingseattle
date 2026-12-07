@@ -281,7 +281,13 @@ export async function fetchFeedPage(url, {
     }
     if (attempt < attempts) {
       const delay = backoffMs * 2 ** (attempt - 1);
-      log.warn?.(`SDCI feed fetch attempt ${attempt}/${attempts} failed (${lastError.message}); retrying in ${delay}ms`);
+      log.warn?.(JSON.stringify({
+        event: "sdci_feed_retry",
+        attempt,
+        attempts,
+        delay_ms: delay,
+        error: lastError.message,
+      }));
       await sleep(delay);
     }
   }

@@ -1,4 +1,7 @@
 // Current site context is shared by permits, independently of the entity graph.
+import { logError } from "./log.js";
+import { readLimitedText } from "./security.js";
+
 export const DEVELOPMENT_SITE_SOURCE = "https://services.arcgis.com/ZOyb2t4B0UYuYNYH/ArcGIS/rest/services/Development_Sites/FeatureServer/0";
 export const DEVELOPMENT_SITE_PAGE = "https://www.arcgis.com/home/item.html?id=4eedf0a9a2d24b9da3547e73d142e1d2";
 export const DEVELOPMENT_SITE_BASE_URL = "https://buildingseattle.com";
@@ -116,9 +119,9 @@ function json(body, status = 200) {
 export async function ingestDevelopmentSites(request, env) {
   let batch;
   try {
-    const text = await request.text();
-    if (text.length > 8_000_000) return json({ error: "Batch is too large" }, 413);
-    batch = validateSiteBatch(JSON.parse(text));
+    const body = await readLimitedText(request, 8_000_000);
+    if (!body.ok) return json({ error: "Batch is too large" }, 413);
+    batch = validateSiteBatch(JSON.parse(body.text));
   } catch (error) {
     return json({ error: error.message }, 400);
   }
@@ -147,7 +150,7 @@ export async function ingestDevelopmentSites(request, env) {
     await env.DB.batch(statements);
     return json({ processed: ids.length, matched: sites.length, unmatched: missing.length });
   } catch (error) {
-    console.error("Development-site reconciliation failed", error);
+    logError("development_site_reconciliation_failed", error);
     return json({ error: "Development-site reconciliation failed; batch rolled back" }, 500);
   }
 }

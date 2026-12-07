@@ -3,6 +3,8 @@
 // parsing. They live here (not in worker.js) because worker.js may not export
 // non-function names.
 
+import { errorMessage, logError, logWarn } from "./log.js";
+
 // --- Public API / MCP access tiers -----------------------------------------
 // Anonymous callers get a sample: small pages, shallow paging, slim rows.
 // A key (env.API_KEYS or the api_keys table) unlocks full rows and depth.
@@ -125,6 +127,84 @@ export function isJsonContentType(request) {
   return (request.headers.get("Content-Type") || "").toLowerCase().includes("application/json");
 }
 
+function concatUint8Arrays(chunks, totalLength) {
+  const combined = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+/**
+ * Read a request body up to `maxBytes` without buffering an unbounded payload.
+ * When `truncate` is false (default), rejects oversized bodies with
+ * `{ ok: false, reason: "too_large", text: "" }` using Content-Length or as
+ * soon as streamed bytes exceed `maxBytes`. When `truncate` is true, cancels
+ * the stream at `maxBytes` and returns `{ ok: true, truncated: true, text }`.
+ */
+export async function readLimitedText(request, maxBytes, { truncate = false } = {}) {
+  const rawLength = request?.headers?.get?.("Content-Length");
+  if (rawLength !== null && rawLength !== undefined && String(rawLength).trim() !== "") {
+    const contentLength = Number(rawLength);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes && !truncate) {
+      return { ok: false, reason: "too_large", text: "" };
+    }
+  }
+
+  if (request?.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      if (total + bytes.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        if (!truncate) {
+          return { ok: false, reason: "too_large", text: "" };
+        }
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(bytes.subarray(0, remaining));
+          total += remaining;
+        }
+        return {
+          ok: true,
+          truncated: true,
+          text: new TextDecoder().decode(concatUint8Arrays(chunks, total)),
+        };
+      }
+      chunks.push(bytes);
+      total += bytes.byteLength;
+    }
+    return {
+      ok: true,
+      truncated: false,
+      text: new TextDecoder().decode(concatUint8Arrays(chunks, total)),
+    };
+  }
+
+  if (typeof request?.text === "function") {
+    const text = await request.text();
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length > maxBytes) {
+      if (!truncate) return { ok: false, reason: "too_large", text: "" };
+      return {
+        ok: true,
+        truncated: true,
+        text: new TextDecoder().decode(bytes.subarray(0, maxBytes)),
+      };
+    }
+    return { ok: true, truncated: false, text };
+  }
+
+  return { ok: true, truncated: false, text: "" };
+}
+
 // --- Rate limiting -----------------------------------------------------------
 
 /**
@@ -139,17 +219,17 @@ export function isJsonContentType(request) {
  * "unavailable" when D1 could not count (fails closed, because every caller
  * guards something that sends email or stores data).
  */
-export async function checkRateLimit(env, { binding, key, limit, windowSeconds, nowMs = Date.now() }) {
+export async function checkRateLimit(env, { binding, key, limit, windowSeconds, nowMs = Date.now(), ctx = null }) {
   const limiter = binding ? env?.[binding] : null;
   if (limiter && typeof limiter.limit === "function") {
     try {
       const { success } = await limiter.limit({ key });
       if (!success) return { allowed: false, reason: "burst" };
     } catch (error) {
-      console.warn(`Rate limiter ${binding} failed; relying on the D1 counter:`, error?.message || error);
+      logWarn("rate_limiter_fallback", { binding, error: errorMessage(error) });
     }
   }
-  return countD1RateLimit(env, key, limit, windowSeconds, nowMs);
+  return countD1RateLimit(env, key, limit, windowSeconds, nowMs, ctx);
 }
 
 /** Boolean form of checkRateLimit. */
@@ -157,7 +237,7 @@ export async function consumeRateLimit(env, options) {
   return (await checkRateLimit(env, options)).allowed;
 }
 
-async function countD1RateLimit(env, key, limit, windowSeconds, nowMs = Date.now()) {
+async function countD1RateLimit(env, key, limit, windowSeconds, nowMs = Date.now(), ctx = null) {
   const windowStart = Math.floor(nowMs / 1000 / windowSeconds) * windowSeconds;
   try {
     const row = await env.DB.prepare(
@@ -168,28 +248,30 @@ async function countD1RateLimit(env, key, limit, windowSeconds, nowMs = Date.now
     )
       .bind(key, windowStart)
       .first();
-    if (Math.random() < 0.02) await pruneRateLimits(env, nowMs);
+    if (ctx && typeof ctx.waitUntil === "function" && Math.random() < 0.02) {
+      ctx.waitUntil(pruneRateLimits(env, nowMs));
+    }
     const allowed = Number(row?.hits || 0) <= limit;
     return { allowed, reason: allowed ? null : "limit" };
   } catch (error) {
-    console.error("D1 rate limiter unavailable:", error?.message || error);
+    logError("d1_rate_limiter_unavailable", error);
     return { allowed: false, reason: "unavailable" };
   }
 }
 
-export async function consumeD1RateLimit(env, key, limit, windowSeconds, nowMs = Date.now()) {
-  return (await countD1RateLimit(env, key, limit, windowSeconds, nowMs)).allowed;
+export async function consumeD1RateLimit(env, key, limit, windowSeconds, nowMs = Date.now(), ctx = null) {
+  return (await countD1RateLimit(env, key, limit, windowSeconds, nowMs, ctx)).allowed;
 }
 
-// Opportunistic cleanup keeps the table small without a cron step; a failure
-// here never affects the request being counted.
+// Opportunistic cleanup keeps the table small without blocking responses;
+// also scheduled in the quiet-hour cron. Failures never affect callers.
 export async function pruneRateLimits(env, nowMs = Date.now()) {
   try {
     await env.DB.prepare("DELETE FROM request_rate_limits WHERE window_start < ?")
       .bind(Math.floor(nowMs / 1000) - 2 * 86400)
       .run();
   } catch (error) {
-    console.warn("Rate-limit cleanup failed:", error?.message || error);
+    logWarn("rate_limit_cleanup_failed", { error: errorMessage(error) });
   }
 }
 
@@ -213,10 +295,10 @@ export function turnstileEnabled(env) {
   const secret = Boolean(String(env?.TURNSTILE_SECRET_KEY || "").trim());
   if (site !== secret && !turnstileHalfConfiguredWarned) {
     turnstileHalfConfiguredWarned = true;
-    console.warn(
-      `Turnstile disabled: ${site ? "TURNSTILE_SITE_KEY" : "TURNSTILE_SECRET_KEY"} is set but ` +
-        `${site ? "TURNSTILE_SECRET_KEY" : "TURNSTILE_SITE_KEY"} is not. Set both or neither.`,
-    );
+    logWarn("turnstile_half_configured", {
+      present: site ? "TURNSTILE_SITE_KEY" : "TURNSTILE_SECRET_KEY",
+      missing: site ? "TURNSTILE_SECRET_KEY" : "TURNSTILE_SITE_KEY",
+    });
   }
   return site && secret;
 }
@@ -234,7 +316,7 @@ export async function verifyTurnstile(env, token, ip) {
     const data = await response.json();
     return data?.success === true;
   } catch (error) {
-    console.warn("Turnstile verification failed:", error?.message || error);
+    logWarn("turnstile_verify_failed", { error: errorMessage(error) });
     return false;
   }
 }
@@ -274,7 +356,9 @@ export async function resolveApiAccess(request, env) {
       if (row) return { tier: "key", keyId: `db:${row.id}` };
     } catch (error) {
       // api_keys is optional; a missing table just means no stored keys.
-      if (!/no such table/i.test(String(error?.message))) console.warn("API key lookup failed:", error?.message || error);
+      if (!/no such table/i.test(errorMessage(error))) {
+        logWarn("api_key_lookup_failed", { error: errorMessage(error) });
+      }
     }
   }
   return { tier: "invalid" };

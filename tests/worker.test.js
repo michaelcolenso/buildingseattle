@@ -3519,3 +3519,30 @@ test("GET /permits includes a contextual dataset CTA", async () => {
   assert.match(html, /utm_content=permits/);
   assert.match(html, /Ballard permits in a spreadsheet/);
 });
+
+test("POST /ingest/permit/enrichment/batch and /ingest/contractor/batch reject >500 items with 413", async () => {
+  const env = createEnv();
+  const oversized = Array.from({ length: 501 }, (_, i) => ({ permit_number: `P-${i}`, name: `Co ${i}` }));
+
+  const enrichRes = await worker.fetch(
+    new Request("http://example.com/ingest/permit/enrichment/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ingest-Token": "test-ingest-token" },
+      body: JSON.stringify({ items: oversized }),
+    }),
+    env,
+    createCtx(),
+  );
+  assert.equal(enrichRes.status, 413);
+
+  const contractorRes = await worker.fetch(
+    new Request("http://example.com/ingest/contractor/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ingest-Token": "test-ingest-token" },
+      body: JSON.stringify({ items: oversized }),
+    }),
+    env,
+    createCtx(),
+  );
+  assert.equal(contractorRes.status, 413);
+});

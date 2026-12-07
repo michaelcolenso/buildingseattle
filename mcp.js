@@ -1,3 +1,4 @@
+import { logError } from "./log.js";
 import { ANON_API_MAX_PAGE, ANON_API_MAX_PER_PAGE, allowedOrigins } from "./security.js";
 
 const PROTOCOL_VERSION = "2025-06-18";
@@ -164,7 +165,7 @@ export async function handleMcpRequest(request, executeTool, options = {}) {
       });
     } catch (cause) {
       // Only messages marked safe (our own validation text) reach the client.
-      if (!cause?.expose) console.error(`MCP tool ${name} failed:`, cause?.stack || cause);
+      if (!cause?.expose) logError("mcp_tool_failed", cause, { tool: name });
       const text = cause?.expose ? cause.message : "The tool failed. Try again later.";
       return respond({
         jsonrpc: "2.0",
