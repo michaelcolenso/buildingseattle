@@ -11093,23 +11093,51 @@ const SITEMAP_STATIC_PATHS = [
   "/privacy",
 ];
 
-const SITEMAP_SECTIONS = {
-  permits: {
+// Record strength: one point each for a named contractor, a value, an issued
+// date, a description of 80+ characters and plan-review data. The permit
+// sitemap is split by this score so Search Console can show indexed vs not
+// indexed per tier. Every permit is in exactly one file; nothing is removed.
+const PERMIT_RECORD_STRENGTH_SQL = `(
+  (contractor_id IS NOT NULL)
+  + (COALESCE(value, 0) > 0)
+  + (COALESCE(issued_date, '') != '')
+  + (length(COALESCE(detailed_description, description, '')) >= 80)
+  + (number_review_cycles IS NOT NULL OR total_days_plan_review IS NOT NULL)
+)`;
+
+const PERMIT_SITEMAP_TIERS = [
+  { type: "permits-strong", where: `${PERMIT_RECORD_STRENGTH_SQL} >= 4` },
+  { type: "permits-medium", where: `${PERMIT_RECORD_STRENGTH_SQL} = 3` },
+  { type: "permits-thin", where: `${PERMIT_RECORD_STRENGTH_SQL} <= 2` },
+];
+
+function permitSitemapSection({ type, where }) {
+  return {
     numbered: true,
     urlPrefix: "/permits/",
-    statsSql: `/* sitemap:stats:permits */
+    statsSql: `/* sitemap:stats:${type} */
       SELECT
         COUNT(*) AS total,
         substr(MAX(COALESCE(updated_at, last_enriched_at, issued_date, created_at)), 1, 10) AS lastmod
-      FROM permits`,
-    rowsSql: `/* sitemap:rows:permits */
+      FROM permits
+      WHERE ${where}`,
+    rowsSql: `/* sitemap:rows:${type} */
       SELECT
         permit_number AS slug,
         substr(COALESCE(updated_at, last_enriched_at, issued_date, created_at), 1, 10) AS lastmod
       FROM permits
+      WHERE ${where}
       ORDER BY permit_number
       LIMIT ? OFFSET ?`,
-  },
+  };
+}
+
+const PERMITS_SITEMAP_LASTMOD_SQL = `/* sitemap:lastmod:permits */
+  SELECT substr(MAX(COALESCE(updated_at, last_enriched_at, issued_date, created_at)), 1, 10) AS lastmod
+  FROM permits`;
+
+const SITEMAP_SECTIONS = {
+  ...Object.fromEntries(PERMIT_SITEMAP_TIERS.map((tier) => [tier.type, permitSitemapSection(tier)])),
   // Only indexable addresses: more than one permit and a real street
   // (addressIsIndexable). Single-permit and city-only pages are noindex.
   addresses: {
@@ -11313,10 +11341,11 @@ async function renderSitemapXml(env, request) {
   const sectionTypes = Object.keys(SITEMAP_SECTIONS);
   const statsEntries = await Promise.all(sectionTypes.map(async (type) => [type, await getSitemapStats(env, type)]));
   const statsByType = Object.fromEntries(statsEntries);
+  const permitLastmods = PERMIT_SITEMAP_TIERS.map((tier) => statsByType[tier.type].lastmod).filter(Boolean).sort();
   const sitemaps = [
     {
       loc: origin + "/sitemaps/static.xml",
-      lastmod: statsByType.permits.lastmod,
+      lastmod: permitLastmods.at(-1) || null,
     },
   ];
 
@@ -11340,7 +11369,10 @@ ${sitemaps.map((sitemap) => renderSitemapIndexEntry(sitemap.loc, sitemap.lastmod
 }
 
 async function renderChildSitemapXml(path, env, request) {
-  const match = path.match(/^\/sitemaps\/([a-z]+?)(?:-(\d+))?\.xml$/);
+  // Types may contain hyphens (permits-strong); the page number is the last
+  // "-N". The path must still equal sitemapChildPath below, so the old
+  // /sitemaps/permits-N.xml files now 404.
+  const match = path.match(/^\/sitemaps\/([a-z][a-z-]*?)(?:-(\d+))?\.xml$/);
   if (!match) {
     return sitemapNotFound();
   }
@@ -11350,7 +11382,8 @@ async function renderChildSitemapXml(path, env, request) {
 
   if (type === "static") {
     if (pageText) return sitemapNotFound();
-    const permitStats = await getSitemapStats(env, "permits");
+    const permitLastmodRow = await env.DB.prepare(PERMITS_SITEMAP_LASTMOD_SQL).first();
+    const permitStats = { lastmod: sitemapDate(permitLastmodRow?.lastmod) };
     let staticPaths = SITEMAP_STATIC_PATHS;
     try {
       if (!(await hasAduDaduData(env))) {

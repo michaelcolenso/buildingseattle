@@ -633,7 +633,7 @@ function createSitemapEnv({ statsByType = {}, rowsByType = {}, aduAvailable = tr
     DB: {
       prepare(query) {
         const sql = query.replace(/\s+/g, " ").trim();
-        const marker = sql.match(/\/\* sitemap:(stats|rows):([a-z]+) \*\//);
+        const marker = sql.match(/\/\* sitemap:(stats|rows|lastmod):([a-z-]+) \*\//);
         let params = [];
 
         const statement = {
@@ -644,6 +644,14 @@ function createSitemapEnv({ statsByType = {}, rowsByType = {}, aduAvailable = tr
           async first() {
             if (sql.includes("adu-tracker:availability")) {
               return aduAvailable ? { has_data: 1 } : null;
+            }
+            if (marker?.[1] === "lastmod" && marker[2] === "permits") {
+              const dates = Object.entries(statsByType)
+                .filter(([type]) => type.startsWith("permits-"))
+                .map(([, stats]) => stats.lastmod)
+                .filter(Boolean)
+                .sort();
+              return { lastmod: dates.at(-1) || null };
             }
             if (!marker || marker[1] !== "stats") {
               throw new Error(`Unhandled sitemap first() query: ${sql}`);
@@ -986,7 +994,9 @@ test("/icons are square install icons at their declared dimensions, served as st
 test("GET /sitemap.xml returns a category index and splits large sections", async () => {
   const env = createSitemapEnv({
     statsByType: {
-      permits: { total: 45001, lastmod: "2026-06-11" },
+      "permits-strong": { total: 45001, lastmod: "2026-06-11" },
+      "permits-medium": { total: 4, lastmod: "2026-06-13" },
+      "permits-thin": { total: 1, lastmod: "2026-06-08" },
       addresses: { total: 2, lastmod: "2026-06-12" },
       projects: { total: 0, lastmod: null },
       contractors: { total: 3, lastmod: "2026-06-10" },
@@ -1001,8 +1011,16 @@ test("GET /sitemap.xml returns a category index and splits large sections", asyn
   assert.match(response.headers.get("Content-Type") || "", /application\/xml/);
   assert.match(xml, /<sitemapindex/);
   assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/static\.xml/);
-  assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/permits-1\.xml/);
-  assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/permits-2\.xml/);
+  // The permit sitemap is split by record strength (strong / medium / thin);
+  // each tier pages on its own, and the old single permits-N files are gone.
+  assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/permits-strong-1\.xml/);
+  assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/permits-strong-2\.xml/);
+  assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/permits-medium-1\.xml/);
+  assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/permits-thin-1\.xml/);
+  assert.doesNotMatch(xml, /permits-medium-2\.xml|permits-thin-2\.xml/);
+  assert.doesNotMatch(xml, /sitemaps\/permits-\d+\.xml/);
+  // static.xml carries the newest permit lastmod across the three tiers.
+  assert.match(xml, /static\.xml<\/loc>\s*<lastmod>2026-06-13<\/lastmod>/);
   assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/addresses-1\.xml/);
   assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/contractors-1\.xml/);
   assert.match(xml, /https:\/\/buildingseattle\.com\/sitemaps\/neighborhoods\.xml/);
@@ -1010,13 +1028,13 @@ test("GET /sitemap.xml returns a category index and splits large sections", asyn
   assert.doesNotMatch(xml, /<priority>|<changefreq>/);
 });
 
-test("GET /sitemaps/permits-1.xml returns canonical URLs with accurate lastmod values", async () => {
+test("GET /sitemaps/permits-strong-1.xml returns canonical URLs with accurate lastmod values", async () => {
   const env = createSitemapEnv({
     statsByType: {
-      permits: { total: 2, lastmod: "2026-06-11" },
+      "permits-strong": { total: 2, lastmod: "2026-06-11" },
     },
     rowsByType: {
-      permits: [
+      "permits-strong": [
         { slug: "PERM 1 & A", lastmod: "2026-06-11" },
         { slug: "PERM-2", lastmod: "2026-06-12" },
       ],
@@ -1024,7 +1042,7 @@ test("GET /sitemaps/permits-1.xml returns canonical URLs with accurate lastmod v
   });
 
   const response = await worker.fetch(
-    new Request("http://example.com/sitemaps/permits-1.xml"),
+    new Request("http://example.com/sitemaps/permits-strong-1.xml"),
     env,
     createCtx(),
   );
@@ -1130,7 +1148,7 @@ test("trust, dataset, API, and error pages ship complete metadata and schema", a
 test("GET /sitemaps/static.xml lists the public aggregate pages", async () => {
   const env = createSitemapEnv({
     statsByType: {
-      permits: { total: 2, lastmod: "2026-06-11" },
+      "permits-strong": { total: 2, lastmod: "2026-06-11" },
     },
   });
 
@@ -1157,7 +1175,7 @@ test("GET /sitemaps/static.xml lists the public aggregate pages", async () => {
 test("GET /sitemaps/static.xml omits the ADU tracker while its page is noindex", async () => {
   const env = createSitemapEnv({
     statsByType: {
-      permits: { total: 2, lastmod: "2026-06-11" },
+      "permits-strong": { total: 2, lastmod: "2026-06-11" },
     },
     aduAvailable: false,
   });
@@ -1173,17 +1191,42 @@ test("GET /sitemaps/static.xml omits the ADU tracker while its page is noindex",
 test("out-of-range sitemap pages return 404", async () => {
   const env = createSitemapEnv({
     statsByType: {
-      permits: { total: 2, lastmod: "2026-06-11" },
+      "permits-strong": { total: 2, lastmod: "2026-06-11" },
     },
   });
 
   const response = await worker.fetch(
-    new Request("http://example.com/sitemaps/permits-2.xml"),
+    new Request("http://example.com/sitemaps/permits-strong-2.xml"),
     env,
     createCtx(),
   );
 
   assert.equal(response.status, 404);
+});
+
+test("the retired single permit sitemap and malformed tier paths return 404", async () => {
+  const env = createSitemapEnv({
+    statsByType: {
+      "permits-strong": { total: 2, lastmod: "2026-06-11" },
+      "permits-medium": { total: 2, lastmod: "2026-06-11" },
+      "permits-thin": { total: 2, lastmod: "2026-06-11" },
+    },
+  });
+
+  for (const path of [
+    "/sitemaps/permits-1.xml",
+    "/sitemaps/permits.xml",
+    "/sitemaps/permits-strong.xml",
+    "/sitemaps/permits-strong-0.xml",
+    "/sitemaps/permits-thin-01.xml",
+    "/sitemaps/permits--1.xml",
+    "/sitemaps/permits-weak-1.xml",
+    "/sitemaps/constructor-1.xml",
+    "/sitemaps/static-1.xml",
+  ]) {
+    const response = await worker.fetch(new Request(`http://example.com${path}`), env, createCtx());
+    assert.equal(response.status, 404, path);
+  }
 });
 
 test("entity hub pages use the entity-graph schema, expose links, and safely serialize JSON-LD", async () => {
