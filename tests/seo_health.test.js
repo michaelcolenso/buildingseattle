@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+
+import { HTML_CACHE_QUERY_PARAMS } from "../edge_cache.js";
 
 import {
   decodedTitleLength,
   entityHubItemCount,
   expectedSchemaType,
   expectedSchemaTypes,
+  FILTER_POLICY_PATHS,
   htmlMetadata,
   isEntityPath,
   pngDimensions,
@@ -97,8 +101,24 @@ test("expectedSchemaType defines representative production page contracts", () =
 test("titleBudget keeps address titles inside SERP truncation while allowing permit detail titles", () => {
   assert.equal(titleBudget("/address/10-e-allison-st-seattle-wa"), 62);
   assert.equal(titleBudget("/neighborhood/beacon-hill"), 70);
-  assert.equal(titleBudget("/permits/6641818-CN"), 92);
+  assert.equal(titleBudget("/permits/6641818-CN"), 100);
   assert.ok(titleBudget("/address/example") < titleBudget("/permits/example"));
+});
+
+test("the permit title budget matches the cap worker.js builds permit titles to", () => {
+  const worker = readFileSync(new URL("../worker.js", import.meta.url), "utf8");
+  const cap = Number(worker.match(/const PERMIT_TITLE_MAX = (\d+);/)?.[1]);
+  assert.equal(titleBudget("/permits/example"), cap);
+});
+
+test("every filter-policy probe uses a parameter its hub reads, so it is never served the cached unfiltered page", () => {
+  for (const path of FILTER_POLICY_PATHS) {
+    const url = new URL(path, "https://buildingseattle.com");
+    const allowed = HTML_CACHE_QUERY_PARAMS[url.pathname] || [];
+    for (const name of url.searchParams.keys()) {
+      assert.ok(allowed.includes(name), `${path}: ${url.pathname} does not read ${name}`);
+    }
+  }
 });
 
 test("decodedTitleLength measures rendered text rather than HTML entities", () => {
