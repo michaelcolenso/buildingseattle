@@ -110,3 +110,33 @@ def test_main_fails_on_degraded_when_asked(monkeypatch, capsys):
     assert "FAIL base-feed run: degraded" in out
     code, out = _run_main(monkeypatch, capsys, ["--fail-on-degraded"], None)
     assert code == 1, out
+
+
+def test_record_age_skips_weekends():
+    # 2026-12-08 04:44 UTC run: newest permit Friday 2026-12-04. A Monday 13:00
+    # ingest holds nothing newer than Friday, and GitHub started the 16:00
+    # check almost 13 hours late. That is 100.7 calendar hours but only 52.7
+    # weekday hours, so it must pass.
+    late_run = dt.datetime(2026, 12, 8, 4, 44, tzinfo=dt.timezone.utc)
+    stats = {"latest_record_date": "2026-12-04", "last_ingest_at": "2026-12-07 13:00:37"}
+    ok, lines = freshness.evaluate(stats, late_run)
+    assert ok, lines
+    assert "52.7 weekday h old" in lines[0]
+
+
+def test_record_age_still_fails_when_weekdays_pass_without_data():
+    # Same Friday date, still nothing new by Thursday morning: three weekdays.
+    thursday = dt.datetime(2026, 12, 10, 4, 44, tzinfo=dt.timezone.utc)
+    stats = {"latest_record_date": "2026-12-04", "last_ingest_at": "2026-12-09 13:00:00"}
+    ok, lines = freshness.evaluate(stats, thursday)
+    assert not ok
+    assert lines[0].startswith("FAIL newest permit")
+
+
+def test_weekday_age_counts_only_monday_to_friday():
+    fri = dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc)
+    mon = dt.datetime(2026, 12, 7, tzinfo=dt.timezone.utc)
+    assert freshness.weekday_age(fri, mon) == dt.timedelta(days=1)
+    sat = dt.datetime(2026, 12, 5, 12, tzinfo=dt.timezone.utc)
+    sun = dt.datetime(2026, 12, 6, 12, tzinfo=dt.timezone.utc)
+    assert freshness.weekday_age(sat, sun) == dt.timedelta(0)

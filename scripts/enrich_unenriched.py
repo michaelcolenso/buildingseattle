@@ -199,7 +199,9 @@ async def main():
     total_posted = 0
     total_licenses = 0
     total_errors = 0
+    total_probed = 0
     post_failures = 0
+    error_samples = []
 
     async with httpx.AsyncClient(timeout=120.0, headers={"User-Agent": USER_AGENT}) as client:
         for i in range(0, total, args.chunk_size):
@@ -211,6 +213,10 @@ async def main():
             results = await enrich_with_license_data(results, args.concurrency)
             ok = [r for r in results if "error" not in r]
             errors = len(results) - len(ok)
+            total_probed += len(ok)
+            for r in results:
+                if "error" in r and len(error_samples) < 3 and r["error"] not in error_samples:
+                    error_samples.append(r["error"])
             flat = [flatten_enrichment(r) for r in ok]
             licenses = sum(1 for f in flat if f.get("contractor_license"))
 
@@ -248,6 +254,19 @@ async def main():
     # A failed ingest POST means enrichment results were not persisted. Do not
     # let GitHub Actions report a green run in that state: callers and monitors
     # must be able to trust the workflow conclusion.
+    if error_samples:
+        print("probe errors (up to 3 distinct):", flush=True)
+        for message in error_samples:
+            print(f"  - {message[:300]}", flush=True)
+
+    # Every probe failing means the SDCI portal turned the whole run away (on
+    # 2026-12-08 it answered GitHub's runner with a bot check). That run
+    # enriches nothing, so it must not report green either.
+    if total and total_probed == 0:
+        raise RuntimeError(
+            f"every SDCI detail probe failed ({total_errors}/{total}); nothing was enriched"
+        )
+
     if post_failures:
         raise RuntimeError(
             f"enrichment ingest failed for {post_failures} chunk(s); "
