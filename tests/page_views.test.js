@@ -176,12 +176,17 @@ test("retention deletes only rows older than 90 days, in bounded batches", async
 
 test("the daily cron runs page_views retention alongside the ingest", async () => {
   const deletes = [];
+  const rateLimitDeletes = [];
   const env = {
     DB: {
       prepare(sql) {
         const statement = {
           bind: () => statement,
-          run: async () => { if (/DELETE FROM page_views/.test(sql)) deletes.push(sql); return { meta: { changes: 0 } }; },
+          run: async () => {
+            if (/DELETE FROM page_views/.test(sql)) deletes.push(sql);
+            if (/DELETE FROM request_rate_limits/.test(sql)) rateLimitDeletes.push(sql);
+            return { meta: { changes: 0 } };
+          },
           first: async () => null,
           all: async () => ({ results: [] }),
         };
@@ -198,6 +203,7 @@ test("the daily cron runs page_views retention alongside the ingest", async () =
     await worker.scheduled({ cron: PAGE_VIEW_RETENTION_CRON }, env, { waitUntil(p) { waits.push(p); } });
     await Promise.allSettled(waits);
     assert.equal(deletes.length, 1, "one bounded delete ran (and stopped: nothing to prune)");
+    assert.equal(rateLimitDeletes.length, 1, "retention cron also prunes stale rate-limit windows");
     // The ingest trigger never runs retention (S7).
     await worker.scheduled({ cron: "0 13 * * *" }, env, { waitUntil(p) { waits.push(p); } });
     await Promise.allSettled(waits);

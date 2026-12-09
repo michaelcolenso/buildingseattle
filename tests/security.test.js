@@ -12,10 +12,12 @@ import {
   ANON_API_MAX_PER_PAGE,
   LEAD_IP_HOURLY_LIMIT,
   THEME_BOOT_SCRIPT_SHA256,
+  checkRateLimit,
   consumeD1RateLimit,
   turnstileEnabled,
   isCrossSiteRequest,
   parseIntegerParam,
+  readLimitedText,
   sha256Hex,
   timingSafeEqualString,
 } from "../security.js";
@@ -702,7 +704,7 @@ test("the CSP is report-only until CSP_ENFORCE=1 (S4)", async () => {
   assert.equal(notQuite.headers.get("Content-Security-Policy"), null, "only the exact value 1 enforces");
 });
 
-test("/csp-report logs a trimmed violation and answers 204", async () => {
+test("/csp-report logs a trimmed structured violation and answers 204", async () => {
   const db = openDatabase();
   const warn = console.warn;
   const lines = [];
@@ -716,11 +718,175 @@ test("/csp-report logs a trimmed violation and answers 204", async () => {
     assert.equal(response.status, 204);
     const garbage = await call(createEnv(db), "/csp-report", { method: "POST", body: "not json" });
     assert.equal(garbage.status, 204);
+    const hugeStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("x".repeat(16384)));
+        controller.close();
+      },
+    });
+    const huge = await call(createEnv(db), "/csp-report", {
+      method: "POST",
+      headers: { "Content-Type": "application/csp-report" },
+      body: hugeStream,
+      duplex: "half",
+    });
+    assert.equal(huge.status, 204);
   } finally {
     console.warn = warn;
   }
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /CSP violation: .*script-src.*rocket-loader/);
+  const parsed = JSON.parse(lines[0]);
+  assert.equal(parsed.event, "csp_violation");
+  assert.equal(parsed.directive, "script-src");
+  assert.match(parsed.blocked, /rocket-loader/);
+});
+
+test("readLimitedText enforces byte limits via Content-Length and streaming without buffering excess", async () => {
+  const declaredTooLarge = new Request(`${SITE}/ingest`, {
+    method: "POST",
+    headers: { "Content-Length": "1000" },
+    body: "small",
+  });
+  assert.deepEqual(await readLimitedText(declaredTooLarge, 100), { ok: false, reason: "too_large", text: "" });
+
+  let reads = 0;
+  let canceled = false;
+  const stream = new ReadableStream({
+    pull(controller) {
+      reads++;
+      controller.enqueue(new TextEncoder().encode("a".repeat(60)));
+      if (reads >= 5) controller.close();
+    },
+    cancel() {
+      canceled = true;
+    },
+  });
+  const streamedTooLarge = new Request(`${SITE}/ingest`, { method: "POST", body: stream, duplex: "half" });
+  const rejected = await readLimitedText(streamedTooLarge, 100);
+  assert.deepEqual(rejected, { ok: false, reason: "too_large", text: "" });
+  assert.equal(canceled, true);
+  assert.equal(reads, 2);
+
+  const truncStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("hello "));
+      controller.enqueue(new TextEncoder().encode("world!"));
+      controller.close();
+    },
+  });
+  const truncated = await readLimitedText(
+    new Request(`${SITE}/csp-report`, { method: "POST", body: truncStream, duplex: "half" }),
+    8,
+    { truncate: true },
+  );
+  assert.deepEqual(truncated, { ok: true, truncated: true, text: "hello wo" });
+
+  const valid = await readLimitedText(new Request(`${SITE}/ok`, { method: "POST", body: "{\"ok\":true}" }), 100);
+  assert.deepEqual(valid, { ok: true, truncated: false, text: "{\"ok\":true}" });
+});
+
+test("checkRateLimit schedules cleanup via ctx.waitUntil without blocking the request", async () => {
+  const db = openDatabase();
+  const env = createEnv(db);
+  const realRandom = Math.random;
+  Math.random = () => 0;
+  const waits = [];
+  let deleteCount = 0;
+  const realPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (/DELETE FROM request_rate_limits/.test(sql)) {
+      const wrapStmt = (stmt) => ({
+        ...stmt,
+        bind: (...args) => wrapStmt(stmt.bind(...args)),
+        run: async () => {
+          deleteCount++;
+          return stmt.run();
+        },
+      });
+      return wrapStmt(realPrepare(sql));
+    }
+    return realPrepare(sql);
+  };
+  try {
+    const noCtx = await checkRateLimit(env, { key: "k1", limit: 5, windowSeconds: 60 });
+    assert.equal(noCtx.allowed, true);
+    assert.equal(deleteCount, 0, "no inline cleanup when ctx is omitted");
+
+    const withCtx = await checkRateLimit(env, {
+      key: "k2",
+      limit: 5,
+      windowSeconds: 60,
+      ctx: { waitUntil(p) { waits.push(p); } },
+    });
+    assert.equal(withCtx.allowed, true);
+    assert.equal(waits.length, 1);
+    await Promise.all(waits);
+    assert.equal(deleteCount, 1);
+  } finally {
+    Math.random = realRandom;
+  }
+});
+
+test("verifyAccessJwt handles concurrent requests and unknown kid refresh without shared request I/O", async () => {
+  const db = openDatabase();
+  const teamDomain = "test-team.cloudflareaccess.com";
+  const aud = "test-aud-123";
+  const keyPair1 = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const keyPair2 = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const jwk1 = { ...(await crypto.subtle.exportKey("jwk", keyPair1.publicKey)), kid: "kid-1", alg: "RS256", use: "sig" };
+  const jwk2 = { ...(await crypto.subtle.exportKey("jwk", keyPair2.publicKey)), kid: "kid-2", alg: "RS256", use: "sig" };
+  const b64u = (buf) => Buffer.from(buf).toString("base64url");
+  const signJwt = async (kid, privateKey, email) => {
+    const h = b64u(JSON.stringify({ alg: "RS256", kid }));
+    const p = b64u(JSON.stringify({ iss: `https://${teamDomain}`, aud, exp: Math.floor(Date.now() / 1000) + 300, email, sub: "u1" }));
+    const sig = await crypto.subtle.sign({ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, privateKey, new TextEncoder().encode(`${h}.${p}`));
+    return `${h}.${p}.${b64u(sig)}`;
+  };
+  const jwt1 = await signJwt("kid-1", keyPair1.privateKey, "a@example.com");
+  const jwt2 = await signJwt("kid-2", keyPair2.privateKey, "b@example.com");
+
+  let certFetches = 0;
+  let activeKeys = [jwk1];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/cdn-cgi/access/certs")) {
+      certFetches++;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(JSON.stringify({ keys: activeKeys }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return realFetch(url);
+  };
+  try {
+    const env = createEnv(db, { CF_ACCESS_TEAM_DOMAIN: teamDomain, CF_ACCESS_AUD: aud });
+    const [r1, r2] = await Promise.all([
+      call(env, "/api/user", { headers: { "CF-Access-Jwt-Assertion": jwt1 } }),
+      call(env, "/api/user", { headers: { "CF-Access-Jwt-Assertion": jwt1 } }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(certFetches, 2, "concurrent cache misses each fetch in their own request context");
+
+    // Next request uses cached jwk1 without fetching; unknown kid triggers refresh to jwk2.
+    const r3 = await call(env, "/api/user", { headers: { "CF-Access-Jwt-Assertion": jwt1 } });
+    assert.equal(r3.status, 200);
+    assert.equal(certFetches, 2);
+
+    activeKeys = [jwk1, jwk2];
+    const r4 = await call(env, "/api/user", { headers: { "CF-Access-Jwt-Assertion": jwt2 } });
+    assert.equal(r4.status, 200);
+    assert.equal((await r4.json()).email, "b@example.com");
+    assert.equal(certFetches, 3);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test("CSP forbids inline script except the hashed theme boot script", async () => {

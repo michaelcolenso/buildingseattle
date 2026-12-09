@@ -222,3 +222,20 @@ test("log_run controls per-batch ingest_logs writes and run_records_updated over
     assert.equal(db.prepare("SELECT records_updated FROM ingest_logs ORDER BY id DESC LIMIT 1").get().records_updated, 1);
   } finally { db.close(); }
 });
+
+test("ingestDevelopmentSites rejects oversized Content-Length before buffering", async () => {
+  const { db, fetch } = fixture();
+  try {
+    const response = await fetch("/ingest/development-sites/batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Ingest-Token": "test-ingest",
+        "Content-Length": "9000001",
+      },
+      body: "{}",
+    });
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), { error: "Batch is too large" });
+  } finally { db.close(); }
+});
