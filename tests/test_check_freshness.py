@@ -125,12 +125,27 @@ def test_record_age_skips_weekends():
 
 
 def test_record_age_still_fails_when_weekdays_pass_without_data():
-    # Same Friday date, still nothing new by Thursday morning: three weekdays.
+    # Same Friday date, still nothing new by Thursday morning: 100.7 weekday h (>4 weekdays).
     thursday = dt.datetime(2026, 12, 10, 4, 44, tzinfo=dt.timezone.utc)
     stats = {"latest_record_date": "2026-12-04", "last_ingest_at": "2026-12-09 13:00:00"}
     ok, lines = freshness.evaluate(stats, thursday)
     assert not ok
     assert lines[0].startswith("FAIL newest permit")
+
+
+def test_record_age_clears_healthy_pre_ingest_lag_on_delayed_runs():
+    # 2026-12-11 07:53 UTC (before the 13:00 UTC ingest) holding Tuesday's 2026-12-08 date:
+    # 79.9 weekday h old, and up to 85.0 weekday h just before 13:00 UTC, both healthy.
+    stats = {"latest_record_date": "2026-12-08", "last_ingest_at": "2026-12-11 06:52:41"}
+    early_friday = dt.datetime(2026, 12, 11, 7, 53, tzinfo=dt.timezone.utc)
+    ok, lines = freshness.evaluate(stats, early_friday)
+    assert ok, lines
+    assert "79.9 weekday h old" in lines[0]
+
+    pre_ingest_friday = dt.datetime(2026, 12, 11, 12, 59, tzinfo=dt.timezone.utc)
+    ok, lines = freshness.evaluate(stats, pre_ingest_friday)
+    assert ok, lines
+    assert "85.0 weekday h old" in lines[0]
 
 
 def test_weekday_age_counts_only_monday_to_friday():

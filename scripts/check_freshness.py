@@ -21,14 +21,20 @@ pass --fail-on-degraded) to fail on it again. Run daily by
 
 Environment (all optional):
   BUILDINGSEATTLE_URL             site base URL (default https://buildingseattle.com)
-  FRESHNESS_MAX_RECORD_AGE_DAYS   default 3, counted in weekdays: Saturdays and
+  FRESHNESS_MAX_RECORD_AGE_DAYS   default 4, counted in weekdays: Saturdays and
                                   Sundays do not age the newest permit date,
                                   because SDCI issues and takes permits on
                                   weekdays and the Monday feed holds nothing
-                                  newer than Friday. GitHub can start the
-                                  scheduled check many hours late, which pushed
-                                  a normal Friday-to-Tuesday gap past a
-                                  calendar-day limit on 2026-12-08.
+                                  newer than Friday. Date-only stamps also
+                                  anchor at 00:00 UTC, and SDCI lags ~2 days,
+                                  so before the 13:00 UTC Worker cron runs a
+                                  healthy permit date reaches ~85 weekday
+                                  hours (~3.5 weekdays); delayed GitHub runs
+                                  on 2026-12-11 (07:53 UTC) tripped a 3-weekday
+                                  limit at 79.9 weekday hours while production
+                                  was healthy. Four weekdays (96 weekday h)
+                                  clears the pre-ingest window while still
+                                  catching multi-weekday stalls.
   FRESHNESS_MAX_INGEST_AGE_HOURS  default 36 (the Worker cron runs daily)
   FRESHNESS_ALLOW_DEGRADED        default 1; 0 fails on a degraded base-feed run
 
@@ -46,7 +52,7 @@ import urllib.error
 import urllib.request
 
 DEFAULT_BASE_URL = "https://buildingseattle.com"
-DEFAULT_MAX_RECORD_AGE_DAYS = 3
+DEFAULT_MAX_RECORD_AGE_DAYS = 4
 DEFAULT_MAX_INGEST_AGE_HOURS = 36
 USER_AGENT = "buildingseattle-freshness/1.0 (+https://buildingseattle.com)"
 
