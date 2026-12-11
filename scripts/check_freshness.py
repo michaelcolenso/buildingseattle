@@ -21,8 +21,14 @@ pass --fail-on-degraded) to fail on it again. Run daily by
 
 Environment (all optional):
   BUILDINGSEATTLE_URL             site base URL (default https://buildingseattle.com)
-  FRESHNESS_MAX_RECORD_AGE_DAYS   default 4 (permits are filed on weekdays,
-                                  so a 3-day weekend alone reaches 3 days)
+  FRESHNESS_MAX_RECORD_AGE_DAYS   default 3, counted in weekdays: Saturdays and
+                                  Sundays do not age the newest permit date,
+                                  because SDCI issues and takes permits on
+                                  weekdays and the Monday feed holds nothing
+                                  newer than Friday. GitHub can start the
+                                  scheduled check many hours late, which pushed
+                                  a normal Friday-to-Tuesday gap past a
+                                  calendar-day limit on 2026-12-08.
   FRESHNESS_MAX_INGEST_AGE_HOURS  default 36 (the Worker cron runs daily)
   FRESHNESS_ALLOW_DEGRADED        default 1; 0 fails on a degraded base-feed run
 
@@ -40,7 +46,7 @@ import urllib.error
 import urllib.request
 
 DEFAULT_BASE_URL = "https://buildingseattle.com"
-DEFAULT_MAX_RECORD_AGE_DAYS = 4
+DEFAULT_MAX_RECORD_AGE_DAYS = 3
 DEFAULT_MAX_INGEST_AGE_HOURS = 36
 USER_AGENT = "buildingseattle-freshness/1.0 (+https://buildingseattle.com)"
 
@@ -62,29 +68,45 @@ def parse_timestamp(value):
     return parsed.astimezone(dt.timezone.utc)
 
 
+def weekday_age(start, end):
+    """Time between two aware datetimes, not counting Saturdays or Sundays (UTC)."""
+    if end <= start:
+        return end - start
+    total = dt.timedelta(0)
+    cursor = start
+    while cursor < end:
+        next_midnight = dt.datetime.combine(cursor.date() + dt.timedelta(days=1), dt.time(), tzinfo=dt.timezone.utc)
+        segment_end = min(next_midnight, end)
+        if cursor.weekday() < 5:
+            total += segment_end - cursor
+        cursor = segment_end
+    return total
+
+
 def evaluate(stats, now, max_record_age_days=DEFAULT_MAX_RECORD_AGE_DAYS,
              max_ingest_age_hours=DEFAULT_MAX_INGEST_AGE_HOURS, allow_degraded=False):
     """Return (ok, lines) for a /api/stats payload at time `now`."""
     lines, ok = [], True
     checks = (
         ("latest_record_date", dt.timedelta(days=max_record_age_days),
-         f"{max_record_age_days} days", "newest permit issued/applied date"),
+         f"{max_record_age_days:g} weekdays", "newest permit issued/applied date", True),
         ("last_ingest_at", dt.timedelta(hours=max_ingest_age_hours),
-         f"{max_ingest_age_hours} hours", "last successful ingest"),
+         f"{max_ingest_age_hours:g} hours", "last successful ingest", False),
     )
-    for field, limit, limit_label, label in checks:
+    for field, limit, limit_label, label, weekdays_only in checks:
         raw = stats.get(field) if isinstance(stats, dict) else None
         when = parse_timestamp(raw)
         if when is None:
             ok = False
             lines.append(f"FAIL {label}: /api/stats {field} is missing or unparseable ({raw!r})")
             continue
-        age = now - when
+        age = weekday_age(when, now) if weekdays_only else now - when
         hours = age.total_seconds() / 3600
         status = "ok  " if age <= limit else "FAIL"
         if age > limit:
             ok = False
-        lines.append(f"{status} {label}: {raw} ({hours:.1f} h old, limit {limit_label})")
+        unit = "weekday h" if weekdays_only else "h"
+        lines.append(f"{status} {label}: {raw} ({hours:.1f} {unit} old, limit {limit_label})")
     feed_status = stats.get("last_feed_status") if isinstance(stats, dict) else None
     if feed_status == "degraded":
         if allow_degraded:
