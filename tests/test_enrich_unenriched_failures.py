@@ -13,7 +13,7 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
-def wire(monkeypatch, probe_results):
+def wire(monkeypatch, probe_results, public_items=()):
     for name in ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "INGEST_API_TOKEN"):
         monkeypatch.setenv(name, "x")
     monkeypatch.setattr(sys, "argv", ["enrich_unenriched.py", "--sleep", "0"])
@@ -27,7 +27,10 @@ def wire(monkeypatch, probe_results):
     async def passthrough(results, concurrency):
         return results
 
-    posted = []
+    class Posted(list):
+        pass
+
+    posted = Posted()
 
     async def post_chunk(client, url, flat, batch, retries):
         posted.extend(flat)
@@ -38,6 +41,16 @@ def wire(monkeypatch, probe_results):
     monkeypatch.setattr(runner, "enrich_with_license_data", passthrough)
     monkeypatch.setattr(runner, "post_chunk", post_chunk)
     monkeypatch.setattr(runner, "flatten_enrichment", lambda r: {"permit_number": r["permit_number"]})
+
+    asked = []
+
+    async def public_enrichments(client, permits, concurrency):
+        asked.extend(p["permit_number"] for p in permits)
+        wanted = set(asked)
+        return [dict(i) for i in public_items if i["permit_number"] in wanted], []
+
+    monkeypatch.setattr(runner, "public_enrichments", public_enrichments)
+    posted.asked = asked
     return posted
 
 
@@ -61,3 +74,32 @@ def test_partial_probe_errors_still_pass(monkeypatch, capsys):
     asyncio.run(runner.main())
     assert [r["permit_number"] for r in posted] == ["A-CN"]
     assert "timed out" in capsys.readouterr().out
+
+
+def test_public_data_fills_new_permits_the_portal_turned_away(monkeypatch, capsys):
+    posted = wire(
+        monkeypatch,
+        [
+            {"permit_number": "A-CN", "error": "403 Forbidden"},
+            {"permit_number": "B-CN", "error": "403 Forbidden"},
+        ],
+        public_items=[{"permit_number": "A-CN", "parcel_number": "DV0000001", "enrichment_source": "public_data"}],
+    )
+    asyncio.run(runner.main())  # green: something was written
+    assert posted.asked == ["A-CN", "B-CN"]
+    assert posted == [{"permit_number": "A-CN", "parcel_number": "DV0000001", "enrichment_source": "public_data"}]
+    out = capsys.readouterr().out
+    assert "::warning title=SDCI portal unreachable::" in out
+    assert "1 from public data only" in out
+
+
+def test_run_still_fails_when_public_data_finds_nothing_either(monkeypatch):
+    wire(monkeypatch, [{"permit_number": "A-CN", "error": "403 Forbidden"}], public_items=[])
+    with pytest.raises(RuntimeError, match="every SDCI detail probe failed"):
+        asyncio.run(runner.main())
+
+
+def test_portal_successes_get_no_public_lookup(monkeypatch):
+    posted = wire(monkeypatch, [{"permit_number": "A-CN"}, {"permit_number": "B-CN", "error": "timed out"}])
+    asyncio.run(runner.main())
+    assert posted.asked == ["B-CN"]

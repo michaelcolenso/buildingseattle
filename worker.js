@@ -10183,9 +10183,18 @@ function normalizeEnrichmentItem(item) {
     housing_units_removed: intOrNull(item.housing_units_removed || otherInfo["Number of Removed Units"]),
     housing_units_existing: intOrNull(item.housing_units_existing || otherInfo["Number of Existing Units"]),
     sleeping_rooms: intOrNull(item.sleeping_rooms || otherInfo["Number of Sleeping Rooms"]),
-    has_required_inspections: item.has_required_inspections ? 1 : 0,
-    has_completed_inspections: item.has_completed_inspections ? 1 : 0,
+    // Absent (public-data items carry no inspection summary) means "unknown",
+    // so the UPDATE keeps what the SDCI portal wrote before. Portal items
+    // always send true/false.
+    has_required_inspections: inspectionFlagOrNull(item.has_required_inspections),
+    has_completed_inspections: inspectionFlagOrNull(item.has_completed_inspections),
+    enrichment_source: item.enrichment_source === "public_data" ? "public_data" : "sdci_detail",
   };
+}
+
+function inspectionFlagOrNull(value) {
+  if (value === undefined || value === null) return null;
+  return value ? 1 : 0;
 }
 
 const INGEST_ENRICHMENT_BATCH_MAX_ITEMS = 500;
@@ -10337,8 +10346,8 @@ async function ingestPermitEnrichmentBatch(request, env) {
           housing_units_removed = COALESCE(?, housing_units_removed),
           housing_units_existing = COALESCE(?, housing_units_existing),
           sleeping_rooms = COALESCE(?, sleeping_rooms),
-          has_required_inspections = ?,
-          has_completed_inspections = ?,
+          has_required_inspections = COALESCE(?, has_required_inspections),
+          has_completed_inspections = COALESCE(?, has_completed_inspections),
           last_enriched_at = CURRENT_TIMESTAMP
         WHERE permit_number = ?
       `,
@@ -10346,7 +10355,7 @@ async function ingestPermitEnrichmentBatch(request, env) {
         contractorId,
         item.permit_detail_url,
         item.contractor_license || null,
-        item.contractor_name ? "wa_lni_license" : "sdci_detail",
+        item.contractor_name ? "wa_lni_license" : item.enrichment_source === "public_data" ? null : "sdci_detail",
         item.work_performed_by,
         item.review_level,
         item.primary_property_use,

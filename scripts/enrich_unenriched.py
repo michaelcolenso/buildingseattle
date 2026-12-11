@@ -10,6 +10,11 @@ existing sdci_detail_probe + sdci_enrich pipeline on them in chunks and
 POSTs results to the Worker's /ingest/permit/enrichment/batch endpoint,
 which writes back to D1 and stamps last_enriched_at.
 
+New permits the portal probe could not read fall back to the city's public
+data (public_enrichment.py): the development site from the Development_Sites
+map layer and the review level from the Plan Review dataset. Stale permits
+already have both, so they get no fallback.
+
 Intended to run from .github/workflows/enrich-daily.yml an hour after
 the Worker's scheduled SDCI ingest, so new permits are enriched the
 same day they land.
@@ -38,6 +43,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from direct_import import ingest_headers, post_batch_with_retries  # noqa: E402
 from sdci_detail_probe import enrich_with_license_data, run_probe  # noqa: E402
 from sdci_enrich import flatten_enrichment  # noqa: E402
+from public_enrichment import public_enrichments  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from enrichment_queue import (  # noqa: E402
@@ -183,6 +189,9 @@ async def main():
             account_id, args.db_id, token, stale_permits_sql(args.stale_limit, args.stale_days)
         )
     permits = merge_targets(new_rows, stale_rows)
+    new_points = {
+        r["permit_number"]: r for r in new_rows if r.get("permit_number")
+    }
     total = len(permits)
     status_changed = sum(1 for r in stale_rows if r.get("status_changed"))
     print(
@@ -200,8 +209,10 @@ async def main():
     total_licenses = 0
     total_errors = 0
     total_probed = 0
+    total_public = 0
     post_failures = 0
     error_samples = []
+    public_error_samples = []
 
     async with httpx.AsyncClient(timeout=120.0, headers={"User-Agent": USER_AGENT}) as client:
         for i in range(0, total, args.chunk_size):
@@ -220,6 +231,22 @@ async def main():
             flat = [flatten_enrichment(r) for r in ok]
             licenses = sum(1 for f in flat if f.get("contractor_license"))
 
+            # New permits the portal turned away: fill what public data has.
+            missed = [
+                new_points[r["permit_number"]]
+                for r in results
+                if "error" in r and r.get("permit_number") in new_points
+            ]
+            public = []
+            if missed:
+                public, public_errors = await public_enrichments(
+                    client, missed, args.concurrency
+                )
+                for message in public_errors:
+                    if len(public_error_samples) < 3 and message not in public_error_samples:
+                        public_error_samples.append(message)
+                flat.extend(public)
+
             try:
                 posted = await post_chunk(
                     client, args.worker_url, flat, args.post_batch, args.retries
@@ -236,8 +263,10 @@ async def main():
             total_posted += posted
             total_licenses += licenses
             total_errors += errors
+            total_public += len(public)
             print(
                 f"chunk {chunk_num}/{chunk_total}: probed {len(ok)}/{len(chunk)}, "
+                f"public data {len(public)}/{len(missed)}, "
                 f"posted {posted}, licenses {licenses}, "
                 f"running totals: posted={total_posted} licenses={total_licenses} errors={total_errors}",
                 flush=True,
@@ -247,7 +276,8 @@ async def main():
                 await asyncio.sleep(args.sleep)
 
     print(
-        f"DONE: posted {total_posted}/{total}, licenses {total_licenses}, errors {total_errors}",
+        f"DONE: posted {total_posted}/{total} ({total_public} from public data only), "
+        f"licenses {total_licenses}, errors {total_errors}",
         flush=True,
     )
 
@@ -258,14 +288,28 @@ async def main():
         print("probe errors (up to 3 distinct):", flush=True)
         for message in error_samples:
             print(f"  - {message[:300]}", flush=True)
+    if public_error_samples:
+        print("public data errors (up to 3 distinct):", flush=True)
+        for message in public_error_samples:
+            print(f"  - {message}", flush=True)
 
     # Every probe failing means the SDCI portal turned the whole run away (on
-    # 2026-12-08 it answered GitHub's runner with a bot check). That run
-    # enriches nothing, so it must not report green either.
+    # 2026-12-08 it answered GitHub's runner with a bot check). If public
+    # data still filled something, the run did useful work: flag the portal
+    # on the run page and stay green. If nothing at all was written, fail.
     if total and total_probed == 0:
-        raise RuntimeError(
-            f"every SDCI detail probe failed ({total_errors}/{total}); nothing was enriched"
-        )
+        if total_public:
+            print(
+                f"::warning title=SDCI portal unreachable::every SDCI detail probe failed "
+                f"({total_errors}/{total}); {total_public} new permits got parcel and "
+                f"review level from public data, but inspections and contractor "
+                f"disclosures were not refreshed",
+                flush=True,
+            )
+        else:
+            raise RuntimeError(
+                f"every SDCI detail probe failed ({total_errors}/{total}); nothing was enriched"
+            )
 
     if post_failures:
         raise RuntimeError(

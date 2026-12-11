@@ -96,3 +96,9 @@ def test_enrich_script_uses_queue_and_apex_default():
     assert ".workers.dev\"" not in source and "aged-morning" not in source
     assert 'DEFAULT_WORKER_URL = "https://buildingseattle.com"' in source
     assert "stale_permits_sql" in source and "new_permits_sql" in source
+
+
+def test_new_queue_carries_coordinates_for_the_public_fallback(db):
+    add_permit(db, "NEW")
+    db.execute("UPDATE permits SET lat = 47.65, lng = -122.41 WHERE permit_number = 'NEW'")
+    assert rows(db, queue.new_permits_sql(5)) == [{"permit_number": "NEW", "lat": 47.65, "lng": -122.41}]

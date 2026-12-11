@@ -31,11 +31,15 @@ def _positive_int(value, name):
 
 
 def new_permits_sql(limit, miss_retry_days=DEFAULT_MISS_RETRY_DAYS):
-    """Never-enriched permits first, then old misses, newest issued first."""
+    """Never-enriched permits first, then old misses, newest issued first.
+
+    lat/lng ride along for the public-data fallback (public_enrichment.py),
+    which finds the development site from the permit's own coordinates.
+    """
     limit = _positive_int(limit, "limit")
     days = _positive_int(miss_retry_days, "miss_retry_days")
     return (
-        "SELECT permit_number FROM permits "
+        "SELECT permit_number, lat, lng FROM permits "
         "WHERE permit_number IS NOT NULL AND parcel_number IS NULL "
         f"AND (last_enriched_at IS NULL OR last_enriched_at < datetime('now', '-{days} days')) "
         "ORDER BY (last_enriched_at IS NULL) DESC, issued_date DESC NULLS LAST, permit_number "

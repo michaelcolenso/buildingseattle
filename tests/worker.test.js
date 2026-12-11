@@ -572,8 +572,8 @@ function createEnv() {
                 permit.housing_units_removed = params[12] ?? permit.housing_units_removed;
                 permit.housing_units_existing = params[13] ?? permit.housing_units_existing;
                 permit.sleeping_rooms = params[14] ?? permit.sleeping_rooms;
-                permit.has_required_inspections = params[15];
-                permit.has_completed_inspections = params[16];
+                permit.has_required_inspections = params[15] ?? permit.has_required_inspections;
+                permit.has_completed_inspections = params[16] ?? permit.has_completed_inspections;
                 permit.last_enriched_at = "2026-05-16 12:00:00";
               }
               return { success: true };
@@ -2688,6 +2688,37 @@ test("POST /ingest/permit/enrichment/batch links permits from contractor license
   assert.equal(permit.expires_date, "2026-12-26");
   assert.equal(permit.sleeping_rooms, 3);
   assert.equal(permit.has_required_inspections, 1);
+});
+
+test("public-data enrichment fills parcel and review level but keeps portal-only fields", async () => {
+  const env = createEnv();
+  const seeded = env._state.permits.find((permit) => permit.permit_number === "PERM456");
+  seeded.has_required_inspections = 1;
+  seeded.has_completed_inspections = 1;
+  seeded.contractor_source = null;
+  seeded.parcel_number = null;
+
+  const response = await worker.fetch(
+    new Request("http://example.com/ingest/permit/enrichment/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Ingest-Token": "test-ingest-token" },
+      body: JSON.stringify({
+        items: [
+          { permit_number: "PERM456", parcel_number: "DV1140354", review_level: "Full +", enrichment_source: "public_data" },
+        ],
+      }),
+    }),
+    env,
+    createCtx(),
+  );
+
+  assert.equal(response.status, 200);
+  const permit = env._state.permits.find((item) => item.permit_number === "PERM456");
+  assert.equal(permit.parcel_number, "DV1140354");
+  assert.equal(permit.review_level, "Full +");
+  assert.equal(permit.has_required_inspections, 1, "no inspection summary in public data, so keep the portal's");
+  assert.equal(permit.has_completed_inspections, 1);
+  assert.equal(permit.contractor_source, null, "public data is not an SDCI detail read");
 });
 
 test("POST /ingest/refresh no longer exists, so the ingest token cannot wipe production", async () => {
