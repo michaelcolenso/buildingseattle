@@ -560,7 +560,10 @@ function createEnv() {
                 permit.contractor_id = params[0] ?? permit.contractor_id;
                 permit.permit_detail_url = params[1] ?? permit.permit_detail_url;
                 permit.contractor_license = params[2] ?? permit.contractor_license;
-                permit.contractor_source = params[3] ?? permit.contractor_source;
+                permit.contractor_source =
+                  permit.contractor_source === "wa_lni_license"
+                    ? permit.contractor_source
+                    : (params[3] ?? permit.contractor_source);
                 permit.work_performed_by = params[4] ?? permit.work_performed_by;
                 permit.review_level = params[5] ?? permit.review_level;
                 permit.primary_property_use = params[6] ?? permit.primary_property_use;
@@ -572,8 +575,8 @@ function createEnv() {
                 permit.housing_units_removed = params[12] ?? permit.housing_units_removed;
                 permit.housing_units_existing = params[13] ?? permit.housing_units_existing;
                 permit.sleeping_rooms = params[14] ?? permit.sleeping_rooms;
-                permit.has_required_inspections = params[15];
-                permit.has_completed_inspections = params[16];
+                permit.has_required_inspections = params[15] ?? permit.has_required_inspections;
+                permit.has_completed_inspections = params[16] ?? permit.has_completed_inspections;
                 permit.last_enriched_at = "2026-05-16 12:00:00";
               }
               return { success: true };
@@ -2688,6 +2691,82 @@ test("POST /ingest/permit/enrichment/batch links permits from contractor license
   assert.equal(permit.expires_date, "2026-12-26");
   assert.equal(permit.sleeping_rooms, 3);
   assert.equal(permit.has_required_inspections, 1);
+});
+
+test("POST /ingest/permit/enrichment/batch preserves portal fields and wa_lni_license when null fields arrive", async () => {
+  const env = createEnv();
+  const seeded = env._state.permits.find((permit) => permit.permit_number === "PERM456");
+  seeded.contractor_id = 1;
+  seeded.contractor_source = "wa_lni_license";
+  seeded.work_performed_by = "Licensed Contractor";
+  seeded.has_required_inspections = 1;
+  seeded.has_completed_inspections = 1;
+
+  const preserveResp = await worker.fetch(
+    new Request("http://example.com/ingest/permit/enrichment/batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Ingest-Token": "test-ingest-token",
+      },
+      body: JSON.stringify({
+        items: [
+          {
+            permit_number: "PERM456",
+            contractor_source: "official_api",
+            review_level: "Full +",
+            primary_property_use: "Single Family/Duplex",
+            parcel_number: "DV0033454",
+            housing_units_existing: 1,
+            record_status_detail: "Issued",
+            expires_date: "2027-06-01",
+            work_performed_by: null,
+            has_required_inspections: null,
+            has_completed_inspections: null,
+          },
+        ],
+      }),
+    }),
+    env,
+    createCtx(),
+  );
+
+  assert.equal(preserveResp.status, 200);
+  assert.equal(seeded.contractor_id, 1);
+  assert.equal(seeded.contractor_source, "wa_lni_license");
+  assert.equal(seeded.work_performed_by, "Licensed Contractor");
+  assert.equal(seeded.has_required_inspections, 1);
+  assert.equal(seeded.has_completed_inspections, 1);
+  assert.equal(seeded.parcel_number, "DV0033454");
+  assert.equal(seeded.review_level, "Full +");
+  assert.equal(seeded.primary_property_use, "Single Family/Duplex");
+  assert.equal(seeded.housing_units_existing, 1);
+  assert.equal(seeded.record_status_detail, "Issued");
+  assert.equal(seeded.expires_date, "2027-06-01");
+
+  const explicitFalseResp = await worker.fetch(
+    new Request("http://example.com/ingest/permit/enrichment/batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Ingest-Token": "test-ingest-token",
+      },
+      body: JSON.stringify({
+        items: [
+          {
+            permit_number: "PERM456",
+            has_required_inspections: false,
+          },
+        ],
+      }),
+    }),
+    env,
+    createCtx(),
+  );
+
+  assert.equal(explicitFalseResp.status, 200);
+  assert.equal(seeded.has_required_inspections, 0);
+  assert.equal(seeded.has_completed_inspections, 1);
 });
 
 test("POST /ingest/refresh no longer exists, so the ingest token cannot wipe production", async () => {
