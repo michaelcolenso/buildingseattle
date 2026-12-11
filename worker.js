@@ -10167,6 +10167,7 @@ function normalizeEnrichmentItem(item) {
     contractor_specialties: cleanFeedText(item.contractor_specialties),
     contractor_years_active: intOrNull(item.contractor_years_active),
     contractor_bonding_capacity: cleanFeedText(item.contractor_bonding_capacity),
+    contractor_source: cleanFeedText(item.contractor_source),
     permit_detail_url: item.permit_detail_url || item.detail_url || null,
     work_performed_by:
       item.work_performed_by ||
@@ -10181,10 +10182,26 @@ function normalizeEnrichmentItem(item) {
     expires_date: dateOrNull(item.expires_date || item.expiration_date),
     housing_units_added: intOrNull(item.housing_units_added || otherInfo["Number of Added Units"]),
     housing_units_removed: intOrNull(item.housing_units_removed || otherInfo["Number of Removed Units"]),
-    housing_units_existing: intOrNull(item.housing_units_existing || otherInfo["Number of Existing Units"]),
+    housing_units_existing: intOrNull(
+      item.housing_units_existing !== undefined &&
+        item.housing_units_existing !== null &&
+        item.housing_units_existing !== ""
+        ? item.housing_units_existing
+        : otherInfo["Number of Existing Units"],
+    ),
     sleeping_rooms: intOrNull(item.sleeping_rooms || otherInfo["Number of Sleeping Rooms"]),
-    has_required_inspections: item.has_required_inspections ? 1 : 0,
-    has_completed_inspections: item.has_completed_inspections ? 1 : 0,
+    has_required_inspections:
+      item.has_required_inspections === null || item.has_required_inspections === undefined
+        ? null
+        : item.has_required_inspections
+          ? 1
+          : 0,
+    has_completed_inspections:
+      item.has_completed_inspections === null || item.has_completed_inspections === undefined
+        ? null
+        : item.has_completed_inspections
+          ? 1
+          : 0,
   };
 }
 
@@ -10325,7 +10342,10 @@ async function ingestPermitEnrichmentBatch(request, env) {
           contractor_id = COALESCE(?, contractor_id),
           permit_detail_url = COALESCE(?, permit_detail_url),
           contractor_license = COALESCE(?, contractor_license),
-          contractor_source = COALESCE(?, contractor_source),
+          contractor_source = CASE
+            WHEN contractor_source = 'wa_lni_license' THEN contractor_source
+            ELSE COALESCE(?, contractor_source)
+          END,
           work_performed_by = COALESCE(?, work_performed_by),
           review_level = COALESCE(?, review_level),
           primary_property_use = COALESCE(?, primary_property_use),
@@ -10337,8 +10357,8 @@ async function ingestPermitEnrichmentBatch(request, env) {
           housing_units_removed = COALESCE(?, housing_units_removed),
           housing_units_existing = COALESCE(?, housing_units_existing),
           sleeping_rooms = COALESCE(?, sleeping_rooms),
-          has_required_inspections = ?,
-          has_completed_inspections = ?,
+          has_required_inspections = COALESCE(?, has_required_inspections),
+          has_completed_inspections = COALESCE(?, has_completed_inspections),
           last_enriched_at = CURRENT_TIMESTAMP
         WHERE permit_number = ?
       `,
@@ -10346,7 +10366,7 @@ async function ingestPermitEnrichmentBatch(request, env) {
         contractorId,
         item.permit_detail_url,
         item.contractor_license || null,
-        item.contractor_name ? "wa_lni_license" : "sdci_detail",
+        item.contractor_name ? "wa_lni_license" : (item.contractor_source || "sdci_detail"),
         item.work_performed_by,
         item.review_level,
         item.primary_property_use,

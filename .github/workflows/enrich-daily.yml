@@ -3,15 +3,18 @@ name: Daily Permit Enrichment
 # Runs scripts/enrich_unenriched.py once a day. Picks up where the
 # Worker scheduled ingest leaves off: the Worker fetches base permit
 # rows from the Seattle Open Data feed at 13:00 UTC, then this job
-# enriches the newest un-enriched permits an hour later by scraping
-# SDCI detail pages + resolving WA L&I licenses, and re-enriches a
-# bounded rotation of stale permits (see scripts/enrichment_queue.py).
+# enriches the newest un-enriched permits an hour later using keyless
+# official APIs (Seattle GIS Development_Sites & PARCEL_GEO, Seattle Open
+# Data k44w-2dcq & Plan Review tqk8-y2z5, and WA L&I Socrata datasets) and
+# refreshes a bounded rotation of stale permits (scripts/enrichment_queue.py).
 # Results POST to https://buildingseattle.com (not workers.dev).
 #
 # Required repo secrets:
 #   CLOUDFLARE_ACCOUNT_ID  Cloudflare account ID
 #   CLOUDFLARE_API_TOKEN   Token with D1 read scope for buildingseattle DB
 #   INGEST_API_TOKEN       Token expected by the Worker /ingest endpoints
+# Optional repo secrets:
+#   SOCRATA_APP_TOKEN      Optional Socrata app token for higher Seattle/WA API limits
 #
 # A failed run opens (or comments on) a "[Workflow failure]" issue.
 
@@ -29,7 +32,7 @@ on:
         default: '100'
         required: false
       concurrency:
-        description: 'Concurrent SDCI/L&I requests per chunk'
+        description: 'Concurrent GIS/SDCI/L&I requests per chunk'
         default: '3'
         required: false
 
@@ -66,6 +69,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           INGEST_API_TOKEN: ${{ secrets.INGEST_API_TOKEN }}
+          SOCRATA_APP_TOKEN: ${{ secrets.SOCRATA_APP_TOKEN }}
           # Dispatch inputs go through env, never straight into the script.
           LIMIT: ${{ inputs.limit || '300' }}
           STALE_LIMIT: ${{ inputs.stale_limit || '100' }}
