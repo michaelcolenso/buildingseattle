@@ -1,7 +1,7 @@
 name: Data Freshness
 
 # Fails when production data has gone stale: the newest permit
-# issued/applied date in /api/stats is older than 3 weekdays, or the last
+# issued/applied date in /api/stats is older than 4 weekdays, or the last
 # successful ingest is older than 36 hours. Reads only the public
 # /api/stats endpoint; needs no secrets. A failure opens (or comments on)
 # a "[Workflow failure] Data Freshness" issue; the next pass closes it.
