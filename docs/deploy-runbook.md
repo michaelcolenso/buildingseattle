@@ -178,7 +178,9 @@ The database is `buildingseattle`. Run commands from a checkout of
     a readable message. A 503 means the D1 rate-limit table is unavailable.
 
 20. **Enforce the CSP after a clean week. [reversible]** Search Workers Logs
-    for `CSP violation:` lines. When there are none for real pages, set the var
+    for events with `event` = `csp_violation` (before PR 125 these were
+    `CSP violation:` text lines). Reports whose `source` is `about` or
+    `chrome-extension` come from visitors' browser extensions, not our pages. When there are none for real pages, set the var
     `CSP_ENFORCE = "1"`. The header then becomes `Content-Security-Policy`.
     Changing a var creates a new version, so the edge cache starts fresh. Undo
     by removing the var.
