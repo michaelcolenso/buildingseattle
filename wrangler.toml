@@ -14,6 +14,10 @@ DEVELOPMENT_SITES_PUBLIC = "true"
 # Share of non-bot HTML page views written to the D1 page_views table (0..1;
 # "0" turns first-party logging off). Bots and crawlers are never logged.
 PAGE_VIEW_SAMPLE_RATE = "1"
+# Enforce the CSP (worker.js cspHeaderName). Turned on 2026-12 after a week of
+# report-only logs showed only browser-extension violations. Remove to go back
+# to Content-Security-Policy-Report-Only.
+CSP_ENFORCE = "1"
 
 # Static brand assets (design tokens, IBM Plex fonts, SVG favicon) served from ./public.
 # Matching paths are served before the Worker runs; everything else falls through to worker.js.
