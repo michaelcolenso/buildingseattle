@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS contractors (
     license_status TEXT,
     ubi TEXT,
     insurance_amount INTEGER,
-    insurance_expires_date DATE
+    insurance_expires_date DATE,
+    license_checked_at DATETIME
 );
 
 CREATE TABLE IF NOT EXISTS permits (

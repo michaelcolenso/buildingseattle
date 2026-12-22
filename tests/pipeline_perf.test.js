@@ -268,7 +268,7 @@ test("template-wide HTML edge cache: warm second fetch skips the render's D1 wor
     // A browser UA, so the page-view insert runs (bots are not logged).
     const request = () =>
       new Request("https://buildingseattle.com/permits/PERM123", {
-        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15" },
+        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Accept-Language": "en-US" },
       });
 
     const first = await worker.fetch(request(), env, createCtx());

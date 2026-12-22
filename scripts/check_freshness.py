@@ -4,7 +4,7 @@
 Reads the public, read-only /api/stats endpoint and exits 1 when either
 
   latest_record_date  newest issued/applied date in the permits table, or
-  last_ingest_at      end time of the last successful permit ingest
+  last_ingest_at      end time of the last completed city-feed run
 
 is older than its threshold, or missing, or when
 
@@ -38,9 +38,8 @@ Environment (all optional):
   FRESHNESS_MAX_INGEST_AGE_HOURS  default 36 (the Worker cron runs daily)
   FRESHNESS_ALLOW_DEGRADED        default 1; 0 fails on a degraded base-feed run
 
-Note: /api/stats `last_ingest_at` counts any successful non-graph,
-non-development-site ingest, including `permit_enrichment` runs, so it can
-hide a dead base-feed cron for a while; the record-date check catches that.
+Note: /api/stats `last_ingest_at` is the daily base-feed run only (run_type
+'scheduled'); enrichment and sweep runs do not count, so a dead cron shows here.
 """
 
 import argparse
@@ -54,6 +53,7 @@ import urllib.request
 DEFAULT_BASE_URL = "https://buildingseattle.com"
 DEFAULT_MAX_RECORD_AGE_DAYS = 4
 DEFAULT_MAX_INGEST_AGE_HOURS = 36
+MAX_LICENSE_CHECK_AGE_HOURS = 48
 USER_AGENT = "buildingseattle-freshness/1.0 (+https://buildingseattle.com)"
 
 
@@ -113,6 +113,16 @@ def evaluate(stats, now, max_record_age_days=DEFAULT_MAX_RECORD_AGE_DAYS,
             ok = False
         unit = "weekday h" if weekdays_only else "h"
         lines.append(f"{status} {label}: {raw} ({hours:.1f} {unit} old, limit {limit_label})")
+    # Reported since December 2026. Contractor pages hide license status after 3
+    # days without a check, so warn the owner before that happens.
+    if isinstance(stats, dict) and "last_license_check_at" in stats:
+        raw = stats["last_license_check_at"]
+        when = parse_timestamp(raw)
+        if when is None or now - when > dt.timedelta(hours=MAX_LICENSE_CHECK_AGE_HOURS):
+            ok = False
+            lines.append(f"FAIL WA L&I license check: {raw!r} (limit {MAX_LICENSE_CHECK_AGE_HOURS} hours; see ingest_logs run_type 'contractor_license')")
+        else:
+            lines.append(f"ok   WA L&I license check: {raw}")
     feed_status = stats.get("last_feed_status") if isinstance(stats, dict) else None
     if feed_status == "degraded":
         if allow_degraded:

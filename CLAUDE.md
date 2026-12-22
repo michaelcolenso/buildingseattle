@@ -57,7 +57,9 @@ CI (`.github/workflows/test.yml`) runs `node --check worker.js`, all Node tests,
 
 Scheduled workflows (`enrich-daily`, `development-sites`, `data-freshness`) end with the reusable `.github/workflows/notify-failure.yml` job, which opens or comments on a `[Workflow failure] <name>` issue and closes it on the next success. `data-freshness.yml` runs `python3 scripts/check_freshness.py` daily against the public `/api/stats` (fails if `latest_record_date` is >4 weekdays or `last_ingest_at` >36 h old). Third-party actions are pinned to full commit SHAs (Dependabot keeps them current); pass dispatch inputs through `env:`, never inline `${{ }}` in `run:`.
 
-### Gumroad Dataset Build
+### Gumroad Dataset Build (paused)
+
+The site sells nothing as of December 2026: no page links Gumroad, and `/data` explains sources and coverage. The build scripts are kept in case that changes.
 
 ```bash
 # Rebuild every shipped dataset artifact (CSVs, dictionary, VERSION,
@@ -115,7 +117,7 @@ Key routes:
 | `GET /address/:slug` | Address / property entity page |
 | `GET /project/:slug` | Inferred project entity page |
 | `GET /neighborhood/:slug` | Neighborhood entity page |
-| `GET /data` | Gumroad dataset landing page (pricing, live stats, buy links) |
+| `GET /data` | Sources, coverage and free access (nothing is sold) |
 | `GET /sitemap.xml` | Sitemap index for all public page types |
 | `GET /sitemaps/:section[-:page].xml` | Category child sitemap; dynamic sections split at 45,000 URLs |
 | `POST /leads` / `/leads/batch` | Lead capture |
@@ -130,6 +132,10 @@ Key routes:
 | `POST /ingest/basis-reset` | Basis Reset event ingest (requires `X-Ingest-Token`) |
 | `POST /admin/build-graph` | Rebuild the derived entity graph (admin auth) |
 | `GET /admin/entity-report` | Entity-graph validation report JSON (admin auth) |
+
+### Contractor license facts
+
+License status, insurance and bond are statements about a named business, so they are shown only while `contractors.license_checked_at` is under 3 days old (`contractor_license.js`). The Worker cron `20 15 * * *` (`LICENSE_REFRESH_CRON`) re-checks every license against data.wa.gov and logs `run_type = 'contractor_license'`; only it sets the stamp. `/api/stats` reports the last good run as `last_license_check_at`, which `scripts/check_freshness.py` watches. If the check stops, the facts disappear and the page links L&I's lookup. Never render `license_status` or insurance columns directly: use `currentCredentials()` / `withCurrentCredentials()`.
 
 ### Database Schema (schema.sql)
 

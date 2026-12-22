@@ -79,6 +79,18 @@ export function projectPagePolicy({ permits, addressId, addressSlug, addressPerm
 // but are noindex,follow and left out of the sitemap and the /addresses hub.
 export const ADDRESS_MIN_INDEXABLE_PERMITS = 2;
 
+// Same rule for contractors: one permit is that permit's own page again. Such
+// pages stay reachable but are noindex,follow and out of the sitemap and hub.
+export const CONTRACTOR_MIN_INDEXABLE_PERMITS = 2;
+
+// SQL twin for a curated contractors row aliased `c`.
+export const CONTRACTOR_INDEXABLE_SQL =
+  `(SELECT COUNT(*) FROM permits cp WHERE cp.contractor_id = c.id) >= ${CONTRACTOR_MIN_INDEXABLE_PERMITS}`;
+
+// SQL twin for a people_orgs row aliased `o`: distinct real permits in any role.
+const ORG_INDEXABLE_SQL =
+  `(SELECT COUNT(DISTINCT ip.permit_id) FROM permit_participants ip JOIN permits ipp ON ipp.id = ip.permit_id WHERE ip.people_org_id = o.id) >= ${CONTRACTOR_MIN_INDEXABLE_PERMITS}`;
+
 // Feed rows with no street ("Seattle, WA") normalize to a city-only address
 // such as /address/seattle-seattle-wa that lumps unrelated permits together.
 const PLACEHOLDER_STREETS = ["", "SEATTLE", "UNKNOWN LOCATION"];
@@ -140,7 +152,8 @@ export function curatedDuplicateSlugSql(alias = "o") {
 
 // The people_orgs rows the sitemap publishes as their own URL: a slug the
 // curated table does not own (the curated page would win the route), a
-// trade-role permit, and no curated contractor with permits under the same
+// trade-role permit, at least CONTRACTOR_MIN_INDEXABLE_PERMITS permits, and no
+// curated contractor with permits under the same
 // name (curatedDuplicateSlugSql). Judged once per org: the twin check is a join
 // on the curated names, not a scan of contractors per row. Defines the CTE
 // `published_orgs (id, slug, updated_at)`.
@@ -155,6 +168,7 @@ export const PUBLISHED_ORGS_CTE = `published_orgs AS (
   WHERE twin.name_key IS NULL
     AND NOT EXISTS (SELECT 1 FROM contractors sc WHERE sc.slug = o.slug)
     AND ${orgHasIndexableRoleSql("o")}
+    AND ${ORG_INDEXABLE_SQL}
 )`;
 
 // Read by renderOrgContractorPage; one row with has_role and curated_slug.
@@ -175,6 +189,7 @@ export const ENTITY_HUBS = {
       JOIN permit_participants pp ON pp.people_org_id = o.id AND pp.role = 'contractor'
       JOIN permits p ON p.id = pp.permit_id`,
     groupSql: "GROUP BY o.id, o.slug, o.name, o.type_guess",
+    baseHavingSql: ORG_INDEXABLE_SQL,
     tiebreakSql: "o.slug",
     sortOptions: { permits: "permit_count DESC, total_value DESC", value: "total_value DESC, permit_count DESC", recent: "latest_activity DESC, permit_count DESC" },
     defaultSort: "permits",

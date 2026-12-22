@@ -24,7 +24,7 @@ test("GET /alerts is a real landing page explaining per-permit alerts (audit E5)
   assert.match(html, /one-click unsubscribe/i);
   assert.match(html, /<form class="bs-search" action="\/permits" method="get"/);
   assert.match(html, /href="\/privacy"/);
-  assert.match(html, /utm_campaign=alerts_page/);
+  assert.match(html, /use the Watch box/);
   // The subscription endpoints are unchanged: POST /alerts is not this page.
   const post = await worker.fetch(new Request("https://buildingseattle.com/alerts", { method: "POST" }), emptyEnv(), ctx());
   assert.equal(post.status, 404);
@@ -35,7 +35,7 @@ test("GET /privacy lists what is collected and links the existing contact addres
   const html = await response.text();
   assert.equal(response.status, 200);
   assert.match(html, /<title>Privacy Notice \| Building Seattle<\/title>/);
-  for (const phrase of [/Permit alert subscriptions/, /Forms/, /Server logs and analytics/, /Cloudflare Web Analytics/, /does not use cookies/, /Gumroad/, /Google Maps/]) {
+  for (const phrase of [/Permit alert subscriptions/, /Forms/, /Server logs and analytics/, /Cloudflare Web Analytics/, /does not use cookies/, /Google Maps/]) {
     assert.match(html, phrase);
   }
   assert.match(html, /href="mailto:alerts@buildingseattle\.com"/);
@@ -59,7 +59,7 @@ test("/about states City of Seattle scope and a real contact link (audit E12)", 
   assert.doesNotMatch(html, /across the Seattle metro|spanning from historical records|reach out via the site/i);
   assert.match(html, /does not cover the rest of King County/);
   assert.match(html, /City of Seattle/);
-  assert.match(html, /applications dated May 15, 2024 to November 6, 2026/);
+  assert.match(html, /applications dated May 15, 2024 onward/);
   assert.match(html, /href="mailto:alerts@buildingseattle\.com"/);
 });
 
@@ -106,7 +106,6 @@ test("neighborhood pages: data-driven meta, labelled rows, view-all links and CT
   assert.match(html, /href="\/addresses\?neighborhood=Ballard"/);
   assert.doesNotMatch(html, /Active projects|No active projects yet/);
   assert.match(html, /href="\/permits\/P-OPEN#permit-alerts"/);
-  assert.match(html, /utm_content=neighborhood/);
 });
 
 test("address pages: parent breadcrumb, no placeholder cards, single-month span, labelled roles (audit E5/E15/E16/E21/G13)", async () => {
@@ -124,7 +123,6 @@ test("address pages: parent breadcrumb, no placeholder cards, single-month span,
   assert.match(html, /<span class="pill"[^>]*>Owner<\/span>/);
   assert.match(html, /Jane Doe<\/a>/);
   assert.match(html, /href="\/permits\/P-OPEN#permit-alerts"/);
-  assert.match(html, /utm_content=address/);
 });
 
 test("project pages use the site brand and a data-driven description (audit E19/G9)", async () => {
@@ -138,7 +136,6 @@ test("project pages use the site brand and a data-driven description (audit E19/
   assert.match(html, /<meta name="description" content="2 Seattle building permits grouped as one project, \$75K counted value, March 2026 to May 2026\./);
   assert.match(html, /href="\/projects"[^>]*>Projects<\/a>/);
   assert.match(html, /match confidence 80\/100/);
-  assert.match(html, /utm_content=project/);
 });
 
 test("people/org contractor pages: display name, role labels, Contractors parent (audit E16/E19/G8/G9)", async () => {
@@ -157,7 +154,6 @@ test("people/org contractor pages: display name, role labels, Contractors parent
   assert.match(html, /<meta name="description" content="Belotti Mchugh Dsn\/Cnst Sr LLC: 2 Seattle building permits as contractor, applicant, 1 active, \$75K counted value\./);
   assert.match(html, /href="\/contractors"[^>]*>Contractors<\/a>/);
   assert.doesNotMatch(html, /No inferred projects yet|No neighborhood data/);
-  assert.match(html, /utm_content=contractor/);
 });
 
 test("curated contractor pages: no backslashes, Contractors parent, labelled rows, no empty speed tiles (audit E15/E17/G8)", async () => {
@@ -178,7 +174,6 @@ test("curated contractor pages: no backslashes, Contractors parent, labelled row
   assert.match(html, /Commercial Construction &middot; 2/);
   assert.doesNotMatch(html, /Build Speed|Permit Speed/);
   assert.match(html, /Search permits for Belotti Mchugh Dsn\/Cnst Sr LLC/);
-  assert.match(html, /utm_content=contractor/);
 });
 
 test("contractor hub cards show a readable type and pluralized counts (audit E16/E18)", async () => {
@@ -246,4 +241,32 @@ test("permit browser filters and cards use human labels (audit E17)", async () =
   assert.match(html, /1 Main St, Seattle, WA<\/a>/);
   assert.match(html, />Acme\/Build LLC<\/a>/);
   assert.match(html, /Mar 20, 2026/);
+});
+
+test("nothing on the site sells or offers the dataset, on any template", async () => {
+  const env = routedEnv([
+    ["FROM contractors WHERE slug", { id: 5, slug: "x", name: "X LLC" }],
+    ["AVG(JulianDay", { total_count: 2, active_count: 1, completed_count: 1 }],
+    ["FROM addresses WHERE slug", { id: 7, slug: "1-main-st", display_address: "1 MAIN ST, SEATTLE, WA" }],
+    ["FROM neighborhoods WHERE slug", { id: 3, name: "Ballard", slug: "ballard" }],
+    ["COUNT(DISTINCT p.id) AS permits", { permits: 2, total_value: 1 }],
+    ["WHERE p.address_id = ? ORDER BY", [openPermit, donePermit]],
+    ["ORDER BY COALESCE(p.issued_date, p.applied_date) DESC LIMIT 15", [openPermit, donePermit]],
+  ]);
+  const paths = ["/", "/data", "/alerts", "/privacy", "/about", "/methodology", "/api-docs", "/openapi.json", "/llms.txt", "/permits", "/contractor/x", "/address/1-main-st", "/neighborhood/ballard"];
+  for (const path of paths) {
+    const response = await worker.fetch(new Request(`https://buildingseattle.com${path}`), env, ctx());
+    const text = await response.text();
+    assert.equal(response.status, 200, path);
+    assert.doesNotMatch(text, /gumroad|buy the dataset|\$49|\$89|spreadsheet\?|"offers"|API key|X-API-Key/i, path);
+  }
+});
+
+test("llms.txt states real coverage and entity paths that resolve", async () => {
+  const text = await (await worker.fetch(new Request("https://buildingseattle.com/llms.txt"), emptyEnv(), ctx())).text();
+  assert.doesNotMatch(text, /every construction permit/i);
+  assert.match(text, /since May 15, 2024/);
+  assert.match(text, /\/neighborhood\/\{slug\}/);
+  assert.match(text, /\/contractor\/\{slug\}/);
+  assert.doesNotMatch(text, /\/(neighborhoods|contractors)\/\{slug\}/);
 });

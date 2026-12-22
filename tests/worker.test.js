@@ -311,7 +311,7 @@ function createEnv() {
               return contractors.find((contractor) => contractor.slug === params[0]) || null;
             }
 
-            if (sql.includes("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites') ORDER BY start_time DESC LIMIT 1")) {
+            if (sql.includes("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license') ORDER BY start_time DESC LIMIT 1")) {
               return ingestLogs[0] || null;
             }
 
@@ -1059,39 +1059,15 @@ test("GET /sitemaps/permits-strong-1.xml returns canonical URLs with accurate la
   assert.doesNotMatch(xml, /<priority>|<changefreq>/);
 });
 
-test("GET /data describes the shipped release, not live D1 counts (audit F6/E12/G11)", async () => {
-  const env = createEnv();
-  const queries = [];
-  const prepare = env.DB.prepare.bind(env.DB);
-  env.DB.prepare = (sql) => { queries.push(sql); return prepare(sql); };
-  const response = await worker.fetch(new Request("http://example.com/data"), env, createCtx());
+test("GET /data explains sources and coverage, sells nothing and links the city feed", async () => {
+  const response = await worker.fetch(new Request("http://example.com/data"), createEnv(), createCtx());
   const html = await response.text();
-
   assert.equal(response.status, 200);
-  assert.match(html, /The Seattle Permit Dataset/);
-  assert.match(html, /gumroad\.com\/l\/seattle-permits/);
-  assert.match(html, /utm_source=buildingseattle/);
-  assert.match(html, /\$49/);
-  assert.match(html, /\$89/);
-  // Counts, coverage and version come from the release constants. The mock
-  // DB holds 2 permits; none of its figures may leak onto the sales page.
-  assert.equal(queries.filter((sql) => /FROM permits/i.test(sql)).length, 0, "the /data page reads no live counts");
-  assert.match(html, /15,581/);
-  assert.match(html, /2,367/);
-  assert.match(html, /\$11\.3B/);
-  assert.match(html, /applied for May 15, 2024 to November 6, 2026/);
-  assert.match(html, /Release 2026-11, built November 8, 2026/);
-  assert.doesNotMatch(html, /\$0\.06B|\$12B\+|13,000\+|2,000\+/);
-  // No coverage overclaims or the old "parcel numbers" claim.
-  assert.doesNotMatch(html, /Every construction permit|Every Seattle construction permit|Everything on this site/i);
-  assert.doesNotMatch(html, /parcel numbers,/i);
-  assert.match(html, /City of Seattle/);
-  // Tier differences are explicit.
-  assert.match(html, /<table class="tier-table">/);
-  assert.match(html, /Contractor CSV: 2,367 contractors/);
-  assert.match(html, /"version":"2026-11"/);
-  assert.match(html, /"temporalCoverage":"2024-05-15\/2026-11-06"/);
-  assert.match(html, /href="\/privacy"/);
+  assert.match(html, /applied for since May 15, 2024/);
+  assert.match(html, /not the city's full archive/);
+  assert.match(html, /data\.seattle\.gov\/Permitting\/Building-Permits\/76t5-zqzr/);
+  assert.match(html, /"isAccessibleForFree":true/);
+  assert.doesNotMatch(html, /"Product"|"offers"|gumroad|refund/i);
 });
 
 test("trust, dataset, API, and error pages ship complete metadata and schema", async () => {
@@ -1117,7 +1093,7 @@ test("trust, dataset, API, and error pages ship complete metadata and schema", a
     assert.match(html, /<meta name="twitter:image" content="https:\/\/buildingseattle\.com\/social\/insight\.png">/, `${path} twitter image`);
     assert.match(html, /<meta property="og:image:width" content="1200">/, `${path} og image width`);
     assert.match(html, /<a class="skip-link" href="#main-content">Skip to content<\/a>/, `${path} skip link`);
-    assert.match(html, /<main id="main-content"/, `${path} main landmark`);
+    assert.match(html, /<main[^>]*id="main-content"/, `${path} main landmark`);
 
     // Heading levels must nest without skipping.
     const levels = [...html.matchAll(/<h([1-6])[\s>]/gi)].map((match) => Number(match[1]));
@@ -1354,7 +1330,7 @@ test("entity hubs paginate deterministically and noindex bounded filter states",
   assert.match(seenSql, /p\.type = \?/);
   assert.match(seenSql, /lower\(COALESCE\(p\.status/);
   // Minimum-value filters use the counted value (repeated demolition valuations once).
-  assert.match(seenSql, /HAVING COALESCE\(SUM\(\(CASE WHEN p\.permit_number LIKE '%-DM'[\s\S]*?END\)\), 0\) >= \?/);
+  assert.match(seenSql, /AND COALESCE\(SUM\(\(CASE WHEN p\.permit_number LIKE '%-DM'[\s\S]*?END\)\), 0\) >= \?/);
   assert.match(seenSql, /ORDER BY total_value DESC, permit_count DESC, o.slug ASC/);
   assert.match(seenSql, /LIMIT 49 OFFSET 96/);
   assert.deepEqual(seenBinds, ["Ballard", "Construction", 1000000]);
@@ -2408,7 +2384,7 @@ test("GET /permits/:permit_number builds a specific title, meta description, and
   // Title: street address + a real work-scope highlight from source data + Seattle, not a generic label.
   // The enriched detail text leads with the tenant/project name ("MangoApps") ahead
   // of the work summary, so it should appear immediately, not just buried mid-sentence.
-  assert.match(html, /<title>760 Aloha St, Seattle — MangoApps Tenant improvement for offices[^<]*\| Building Seattle<\/title>/);
+  assert.match(html, /<title>760 Aloha St, Seattle — MangoApps Tenant improvement[^<]*\(#PERM123\)<\/title>/);
   assert.doesNotMatch(html, /<title>[^<]*undefined[^<]*<\/title>/);
 
   // Meta description answers: what work, where, permit number/status, contractor.
@@ -2469,7 +2445,8 @@ test("GET /permits/:permit_number falls back to permit type and plain text for s
   const titleMatch = html.match(/<title>([^<]*)<\/title>/);
   assert.ok(titleMatch);
   assert.match(titleMatch[1], /^1200 5th Ave, Seattle —/);
-  assert.match(titleMatch[1], /\| Building Seattle$/);
+  assert.match(titleMatch[1], /\(#PERM123\)$/);
+  assert.ok(titleMatch[1].length <= 70, `title is ${titleMatch[1].length} characters`);
 
   const summaryMatch = html.match(/<p class="permit-summary">([\s\S]*?)<\/p>/);
   assert.ok(summaryMatch);
@@ -2970,7 +2947,7 @@ test("permit and address pages promote source-backed project descriptors and ent
   const permitResponse = await worker.fetch(new Request("http://example.com/permits/7120268-CN"), env, createCtx());
   const permitHtml = await permitResponse.text();
   assert.equal(permitResponse.status, 200);
-  assert.match(permitHtml, /<title>760 Aloha St, Seattle — MangoApps Tenant improvement for offices \(#7120268-CN\) \| Building Seattle<\/title>/);
+  assert.match(permitHtml, /<title>760 Aloha St, Seattle — MangoApps Tenant improvement[^<]*\(#7120268-CN\)<\/title>/);
   assert.doesNotMatch(permitHtml, /<title>[^<]*MangoApps Tenant improvement for offices \(MangoApps\)/);
   assert.match(permitHtml, /<meta name="description" content="[^>]*MangoApps[^>]*760 ALOHA ST/);
   assert.match(permitHtml, /<h1 class="permit-title">760 Aloha St, Seattle, WA <span class="permit-title-id">Permit <span class="bs-id">7120268-CN<\/span><\/span><\/h1>[\s\S]*MangoApps/);
@@ -3094,7 +3071,7 @@ test("permit and address pages use safe, useful fallbacks for sparse records", a
   const permitHtml = await permitResponse.text();
   assert.equal(permitResponse.status, 200);
   assert.match(permitHtml, /<h1 class="permit-title">Seattle <span class="permit-title-id">Permit <span class="bs-id">SPARSE-1<\/span><\/span><\/h1>/);
-  assert.match(permitHtml, /<title>Seattle — General Construction permit \(#SPARSE-1\) \| Building Seattle<\/title>/);
+  assert.match(permitHtml, /<title>Seattle — General Construction permit \(#SPARSE-1\)<\/title>/);
   assert.match(permitHtml, /<meta name="description" content="[^>]*Permit SPARSE-1/);
   assert.doesNotMatch(permitHtml, /undefined|null|NaN/);
 
@@ -3178,6 +3155,7 @@ function createContractorPageEnv({ contractor, permits, totalCount, neighborhood
                 total_count: totalCount,
                 active_count: 18,
                 completed_count: 5,
+                closed_count: 8,
               };
             }
             return null;
@@ -3217,6 +3195,7 @@ test("GET /contractor/:slug reports the true permit total, not the capped list l
       description: null,
       license_status: "ACTIVE",
       license_number: "ABBOTCL781KS",
+      license_checked_at: new Date().toISOString(),
     },
     permits,
     totalCount: 27,
@@ -3243,8 +3222,9 @@ test("GET /contractor/:slug reports the true permit total, not the capped list l
   assert.match(html, /<a class="skip-link" href="#main-content">/);
   assert.match(html, /About Abbott Construction LLC/);
   assert.doesNotMatch(html, /#3b82f6/);
-  assert.match(html, /color:var\(--text-muted\)">Verified via WA Labor/);
+  assert.match(html, /color:var\(--text-muted\)">Checked with WA Labor/);
   assert.match(html, /background:var\(--success\);color:var\(--surface\)/);
+  assert.match(html, />63%<\/div>\s*<div class="bs-metric__label">Closed Permits Completed/);
 });
 
 test("global nav hamburger exposes and toggles its expanded state", async () => {
@@ -3625,21 +3605,13 @@ test("POST /ingest/contractor/batch persists WA L&I contact, address, bond and s
     ).text();
     assert.match(html, /\(206\) 555-0144/);
     assert.match(html, /100 Main St, Seattle, WA 98104/);
-    assert.match(html, /\$30,000/);
+    assert.doesNotMatch(html, /\$30,000|>ACTIVE</, "unchecked L&I facts stay hidden");
     assert.match(html, /11 years/);
     assert.match(html, /General, Commercial/);
     assert.match(html, /data-watchlist-form/);
   } finally {
     db.close();
   }
-});
-
-test("GET /permits includes a contextual dataset CTA", async () => {
-  const html = await (
-    await worker.fetch(new Request("https://buildingseattle.com/permits?neighborhood=Ballard"), createEnv(), createCtx())
-  ).text();
-  assert.match(html, /utm_content=permits/);
-  assert.match(html, /Ballard permits in a spreadsheet/);
 });
 
 test("POST /ingest/permit/enrichment/batch and /ingest/contractor/batch reject >500 items with 413", async () => {
