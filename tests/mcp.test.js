@@ -87,7 +87,7 @@ test("MCP tool failures never echo internal error text (A4)", async () => {
   assert.match((await exposed.json()).result.content[0].text, /Anonymous access is limited/);
 });
 
-test("MCP results carry attribution and, without a key, the dataset link (F11)", async () => {
+test("MCP results carry attribution and, without a key, the data page link (F11)", async () => {
   const anonymous = await handleMcpRequest(
     request({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "get_stats", arguments: {} } }),
     async () => ({ permits: 1 }),
@@ -96,7 +96,7 @@ test("MCP results carry attribution and, without a key, the dataset link (F11)",
   assert.equal(payload.result._meta["buildingseattle.com/attribution"].access, "anonymous");
   assert.match(payload.result.content.at(-1).text, /buildingseattle\.com\/data/);
   const init = await (await handleMcpRequest(request({ jsonrpc: "2.0", id: 11, method: "initialize", params: {} }))).json();
-  assert.match(init.result.instructions, /sample/);
+  assert.match(init.result.instructions, /up to 25 summary rows/);
   const keyed = await handleMcpRequest(
     request({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "get_stats", arguments: {} } }),
     async () => ({ permits: 1 }),

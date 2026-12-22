@@ -2,18 +2,18 @@ import { logError } from "./log.js";
 import { ANON_API_MAX_PAGE, ANON_API_MAX_PER_PAGE, allowedOrigins } from "./security.js";
 
 const PROTOCOL_VERSION = "2025-06-18";
-const DATASET_URL = "https://buildingseattle.com/data";
+const DATA_URL = "https://buildingseattle.com/data";
 const ATTRIBUTION = {
   source: "Building Seattle (buildingseattle.com), from City of Seattle SDCI open data",
   license: "Seattle open data; Building Seattle enrichment for reference use",
-  full_dataset: DATASET_URL,
+  data_sources: DATA_URL,
 };
 
 export const MCP_TOOLS = [
   {
     name: "search_permits",
     title: "Search Seattle permits",
-    description: `Search Seattle construction permits with optional filters and pagination. Without an API key, results are a sample: up to ${ANON_API_MAX_PER_PAGE} summary rows per page and the first ${ANON_API_MAX_PAGE} pages. Send an X-API-Key header for full rows, or see ${DATASET_URL} for the complete dataset.`,
+    description: `Search Seattle construction permits with optional filters and pagination. Returns up to ${ANON_API_MAX_PER_PAGE} summary rows per page for the first ${ANON_API_MAX_PAGE} pages. For bulk data, ${DATA_URL} links the City of Seattle feed.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -133,7 +133,7 @@ export async function handleMcpRequest(request, executeTool, options = {}) {
         serverInfo: { name: "building-seattle", title: "Building Seattle", version: "1.0.0" },
         instructions: keyed
           ? "Use these read-only tools to research Seattle construction permits and contractors."
-          : `Use these read-only tools to research Seattle construction permits and contractors. Without an API key, search_permits returns a sample (${ANON_API_MAX_PER_PAGE} summary rows per page, first ${ANON_API_MAX_PAGE} pages); the full dataset is at ${DATASET_URL}.`,
+          : `Use these read-only tools to research Seattle construction permits and contractors. search_permits returns up to ${ANON_API_MAX_PER_PAGE} summary rows per page for the first ${ANON_API_MAX_PAGE} pages; ${DATA_URL} lists the sources.`,
       },
     });
   }
@@ -150,7 +150,7 @@ export async function handleMcpRequest(request, executeTool, options = {}) {
       const data = await executeTool(name, args);
       const note = keyed
         ? `Source: ${ATTRIBUTION.source}.`
-        : `Source: ${ATTRIBUTION.source}. Sample results; full dataset: ${DATASET_URL}`;
+        : `Source: ${ATTRIBUTION.source}. Summary rows; sources and coverage: ${DATA_URL}`;
       return respond({
         jsonrpc: "2.0",
         id: message.id,

@@ -34,11 +34,15 @@ const BOTS = [
   "python-requests/2.31.0",
   "Go-http-client/1.1",
   "UptimeRobot/2.0",
+  "Cloudflare-AI-Search-External (https://developers.cloudflare.com/ai-search; ai-search@cloudflare.com)",
+  "Turnitin (https://bit.ly/2UvnfoQ)",
   "",
 ];
 
 function request(path, ua, extra = {}) {
-  const headers = ua === undefined ? {} : { "User-Agent": ua };
+  // What a browser sends for a page someone opened.
+  const headers = { "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Accept-Language": "en-US" };
+  if (ua !== undefined) headers["User-Agent"] = ua;
   return new Request(`https://buildingseattle.com${path}`, { headers: { ...headers, ...(extra.headers || {}) } });
 }
 
@@ -49,6 +53,14 @@ test("known bots, crawlers, scripted clients and empty UAs are not logged; brows
   }
   assert.equal(shouldLogPageView(request("/", BOTS[0]), {}), false);
   assert.equal(shouldLogPageView(request("/", CHROME), {}), true);
+});
+
+test("a copied browser UA without browser navigation headers is not logged, nor is a prefetch", () => {
+  const spoof = new Request("https://buildingseattle.com/", { headers: { "User-Agent": CHROME, Referer: "https://www.google.com/" } });
+  assert.equal(shouldLogPageView(spoof, {}), false);
+  assert.equal(shouldLogPageView(request("/", CHROME, { headers: { "Sec-Purpose": "prefetch;prerender" } }), {}), false);
+  assert.equal(shouldLogPageView(request("/", CHROME, { headers: { "Sec-Fetch-Mode": "cors" } }), {}), false);
+  assert.equal(shouldLogPageView(request("/", SAFARI_IOS), {}), true);
 });
 
 test("sampling rate comes from PAGE_VIEW_SAMPLE_RATE, clamped, default 1, 0 disables", () => {
@@ -217,7 +229,7 @@ test("the daily cron runs page_views retention alongside the ingest", async () =
 test("wrangler.toml has the ingest cron and the separate retention cron (S7)", () => {
   const toml = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
   const crons = JSON.parse(toml.match(/^crons\s*=\s*(\[[^\]]*\])/m)[1]);
-  assert.deepEqual(crons, ["0 13 * * *", PAGE_VIEW_RETENTION_CRON]);
+  assert.deepEqual(crons, ["0 13 * * *", PAGE_VIEW_RETENTION_CRON, "20 15 * * *"]);
   const [minute, hour] = PAGE_VIEW_RETENTION_CRON.split(" ").map(Number);
   assert.ok(Math.abs(hour * 60 + minute - 13 * 60) >= 120, "retention runs well away from the 13:00 UTC ingest");
 });

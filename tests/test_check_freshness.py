@@ -33,6 +33,15 @@ def test_old_ingest_fails():
     assert lines[1].startswith("FAIL last successful ingest")
 
 
+def test_license_check_is_watched_once_reported():
+    stats = {"latest_record_date": "2026-11-25", "last_ingest_at": "2026-11-27 13:02:11"}
+    assert freshness.evaluate(stats, NOW)[0]
+    assert freshness.evaluate({**stats, "last_license_check_at": "2026-11-26 15:20:40"}, NOW)[0]
+    for stale in (None, "2026-11-25 15:20:00"):
+        ok, lines = freshness.evaluate({**stats, "last_license_check_at": stale}, NOW)
+        assert not ok and any("license check" in line for line in lines)
+
+
 def test_missing_fields_fail():
     ok, lines = freshness.evaluate({"permits": 10}, NOW)
     assert not ok

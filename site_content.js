@@ -3,30 +3,9 @@
 // import them directly. (worker.js may not export non-function values; see
 // CLAUDE.md, so constants shared with tests live here.)
 
-// ---------------------------------------------------------------------------
-// Shipped Gumroad dataset release.
-//
-// UPDATE ON EVERY DATASET RELEASE. After `python3 gumroad/build_dataset.py`,
-// copy the new values from gumroad/VERSION.txt (records, columns, export date,
-// value totals, neighborhoods), the row count of gumroad/contractors.csv, and
-// the first/last applied_date in gumroad/buildingseattle_permits.csv.
-// tests/site_content.test.js fails when these drift from the committed files.
-// The /data page reads these values instead of live D1 counts, because buyers
-// receive the shipped file, not the live database.
-// ---------------------------------------------------------------------------
-export const DATASET_RELEASE = Object.freeze({
-  version: "2026-11",
-  exportDate: "2026-11-08",
-  records: 15581,
-  columns: 38,
-  contractors: 2367,
-  neighborhoods: 53,
-  countedValue: 11250805473,
-  declaredValue: 14599801224,
-  appliedFrom: "2024-05-15",
-  appliedThrough: "2026-11-06",
-  sampleRows: 100,
-});
+// First application date the site holds (the ingest floor; the city feed goes
+// back further). Every coverage statement reads this.
+export const COVERAGE_FROM = "2024-05-15";
 
 // Contact address that already exists in the codebase (the alert sender,
 // ALERT_EMAIL_FROM in worker.js). No other address is published.
@@ -196,24 +175,6 @@ export function latestSourceEventDate(permits) {
 // ---------------------------------------------------------------------------
 
 /**
- * One concise dataset call to action for an entity page. `context` names the
- * page type and becomes utm_content, so /data visits can be attributed.
- */
-export function renderDatasetCta({ context, subject, count }) {
-  const recordPhrase = count
-    ? `${countLabel(count, "permit", "permits")} like the ${count === 1 ? "one" : "ones"} on this page`
-    : "every permit on this site";
-  const lead = subject
-    ? `Need ${escapeHtml(subject)} in a spreadsheet?`
-    : "Need this in a spreadsheet?";
-  return `<aside class="bs-card ent-cta" aria-label="Download the dataset">
-      <h3 style="margin:0 0 0.35rem;">${lead}</h3>
-      <p style="margin:0 0 0.75rem;font-size:0.9rem;color:var(--text-muted);">The Seattle permit dataset has ${escapeHtml(recordPhrase)} in one CSV: ${DATASET_RELEASE.records.toLocaleString("en-US")} records, ${DATASET_RELEASE.columns} columns, release ${escapeHtml(DATASET_RELEASE.version)}. Free ${DATASET_RELEASE.sampleRows}-row sample.</p>
-      <a class="ent-link" href="/data?utm_source=buildingseattle&amp;utm_medium=site&amp;utm_campaign=entity_cta&amp;utm_content=${encodeURIComponent(context)}">See the dataset &rarr;</a>
-    </aside>`;
-}
-
-/**
  * Alert entry point for an entity page. Alerts are per permit, so the block
  * points at the newest permit that can still change status. With none, it
  * explains alerts and links the landing page instead of offering a dead end.
@@ -248,7 +209,7 @@ export const FOOTER_LINKS = Object.freeze([
   { href: "/addresses", label: "Addresses" },
   { href: "/insights", label: "Insights" },
   { href: "/alerts", label: "Alerts" },
-  { href: "/data", label: "Dataset" },
+  { href: "/data", label: "Data" },
   { href: "/methodology", label: "Methodology" },
   { href: "/api-docs", label: "API" },
   { href: "/about", label: "About" },

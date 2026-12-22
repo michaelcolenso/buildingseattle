@@ -101,7 +101,7 @@ test("expectedSchemaType defines representative production page contracts", () =
 test("titleBudget keeps address titles inside SERP truncation while allowing permit detail titles", () => {
   assert.equal(titleBudget("/address/10-e-allison-st-seattle-wa"), 62);
   assert.equal(titleBudget("/neighborhood/beacon-hill"), 70);
-  assert.equal(titleBudget("/permits/6641818-CN"), 100);
+  assert.equal(titleBudget("/permits/6641818-CN"), 70);
   assert.ok(titleBudget("/address/example") < titleBudget("/permits/example"));
 });
 

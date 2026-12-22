@@ -34,7 +34,7 @@ export const ANALYTICS_MAX_DAYS = 30;
 // has no generic token. Tokens are matched literally.
 const BOT_UA_TOKENS = [
   "bot/", "bot;", "bot)", "bot-", "-bot", "_bot", "robot", "+http", "crawl", "spider", "slurp", "scrap",
-  "fetcher", "archiver", "semrush", "ahrefs", "mj12", "dotbot", "petalbot", "bytespider", "shapbot",
+  "fetcher", "archiver", "cloudflare-ai-search", "turnitin", "semrush", "ahrefs", "mj12", "dotbot", "petalbot", "bytespider", "shapbot",
   "dataforseo", "serpstat", "seokicks", "blexbot", "barkrowler", "megaindex", "screaming frog", "sitebulb",
   "yandexbot", "yandeximages", "baiduspider", "applebot", "bingpreview", "googleother", "google-inspectiontool",
   "google-extended", "storebot", "adsbot", "mediapartners", "feedfetcher", "duckduckbot", "duckassistbot",
@@ -63,6 +63,17 @@ export function isLikelyBot(userAgent) {
   return BOT_UA_PATTERN.test(ua);
 }
 
+// True when the request carries the headers a real browser sends for a page the
+// person opened. Scrapers that copy a Chrome User-Agent (and a Google referrer)
+// rarely send them; they made up most of the log in December 2026. Browsers
+// older than about 2023 lack Sec-Fetch-* and are not counted, and neither are
+// speculative prefetches the person may never open.
+export function isBrowserNavigation(request) {
+  const header = (name) => String(request?.headers?.get?.(name) || "").toLowerCase();
+  if (header("sec-purpose").includes("prefetch") || header("purpose") === "prefetch") return false;
+  return header("sec-fetch-mode") === "navigate" && header("sec-fetch-dest") === "document" && header("accept-language") !== "";
+}
+
 // The sampling rate from env (string var), clamped to [0, 1]; default 1.
 export function pageViewSampleRate(env) {
   const raw = env?.PAGE_VIEW_SAMPLE_RATE;
@@ -79,6 +90,7 @@ export function shouldLogPageView(request, env, random = Math.random) {
   // Cloudflare marks verified bots (Googlebot etc.) on some plans; respect it
   // when present.
   if (request?.cf?.botManagement?.verifiedBot || request?.cf?.verifiedBotCategory) return false;
+  if (!isBrowserNavigation(request)) return false;
   const rate = pageViewSampleRate(env);
   if (rate <= 0) return false;
   if (rate >= 1) return true;

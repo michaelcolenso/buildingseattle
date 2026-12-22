@@ -13,6 +13,8 @@ import {
 } from "./adu.js";
 import {
   ADDRESS_MIN_INDEXABLE_PERMITS,
+  CONTRACTOR_INDEXABLE_SQL,
+  CONTRACTOR_MIN_INDEXABLE_PERMITS,
   ENTITY_HUBS,
   MULTI_PERMIT_PROJECT_SQL,
   ORG_INDEX_POLICY_SQL,
@@ -34,9 +36,9 @@ import { countedValueSql, countedValues } from "./value_counting.js";
 import { bsIcon, bsStatusPill, bsTransition, themeBootScript, themeToggleButton, themeToggleStyles, themedLockup } from "./brand_ui.js";
 import { handleMcpRequest, MCP_TOOLS } from "./mcp.js";
 import {
-  DATASET_RELEASE, SITE_CONTACT_EMAIL, FOOTER_LINKS,
+  COVERAGE_FROM, SITE_CONTACT_EMAIL, FOOTER_LINKS,
   countLabel, formatCount, smartTitleCase, displayName, statusLabel, isClosedPermitStatus, roleLabel, roleList,
-  formatCalendarDate, formatMonthYear, latestSourceEventDate, renderDatasetCta, renderAlertCta,
+  formatCalendarDate, formatMonthYear, latestSourceEventDate, renderAlertCta,
 } from "./site_content.js";
 import {
   WATCHLIST_PERMITS_PER_DIGEST,
@@ -52,6 +54,7 @@ import {
   developmentSiteJoin, developmentSiteColumns, withDevelopmentSiteFields,
   ingestDevelopmentSites, getDevelopmentSiteGeometry, renderDevelopmentSiteCard, DEVELOPMENT_SITE_SCHEMA, DEVELOPMENT_SITE_FIELDS, developmentSitesArePublic,
 } from "./development_sites.js";
+import { currentCredentials, LICENSE_REFRESH_CRON, LICENSE_STAMP_ON_UPSERT_SQL, LNI_VERIFY_URL, refreshContractorLicenses, withCurrentCredentials } from "./contractor_license.js";
 import { errorMessage as formatErrorMessage, logError, logInfo, logWarn } from "./log.js";
 import {
   ALERT_CONFIRMATION_TTL_DAYS, ALERT_EMAIL_DAILY_LIMIT, ALERT_IP_HOURLY_LIMIT, ALERT_RESEND_COOLDOWN_MINUTES,
@@ -325,7 +328,7 @@ export default {
           return secure(apiErrorResponse("Invalid API key", 401));
         }
         if (!(await allowPublicApiRequest(request, env, apiAccess))) {
-          return secure(apiErrorResponse("Too many requests. Slow down or use an API key.", 429, { "Retry-After": "60" }));
+          return secure(apiErrorResponse("Too many requests. Slow down and try again in a minute.", 429, { "Retry-After": "60" }));
         }
       }
 
@@ -499,7 +502,7 @@ export default {
 
       if (path === "/data" || path === "/data/") {
         ctx.waitUntil(logPageView(request, env, "/data"));
-        return secure(await renderDataPage(env));
+        return secure(renderDataPage());
       }
 
       if (path === "/api/admin/stats") {
@@ -725,6 +728,10 @@ export default {
   async scheduled(event, env, ctx) {
     if (event?.cron === PAGE_VIEW_RETENTION_CRON) {
       ctx.waitUntil(Promise.all([runPageViewRetention(env), pruneRateLimits(env)]));
+      return;
+    }
+    if (event?.cron === LICENSE_REFRESH_CRON) {
+      ctx.waitUntil(runLicenseRefresh(env));
       return;
     }
     ctx.waitUntil(runScheduledIngest(env));
@@ -1324,7 +1331,7 @@ function renderFooter() {
   return `<footer class="global-footer">
       <div class="global-footer-row">
         <div>Building Seattle &mdash; Seattle construction intelligence</div>
-        <nav aria-label="Footer navigation">${links} &middot; <a href="https://buildingseattle.gumroad.com/l/seattle-permits?utm_source=buildingseattle&utm_medium=site&utm_campaign=footer" rel="noopener">Buy the dataset</a></nav>
+        <nav aria-label="Footer navigation">${links}</nav>
       </div>
     </footer>`;
 }
@@ -1424,18 +1431,21 @@ export async function getCanonicalStats(env) {
          COUNT(DISTINCT CASE WHEN contractor_id IS NOT NULL THEN contractor_id END) AS contractors,
          COUNT(DISTINCT CASE WHEN contractor_id IS NOT NULL AND lower(COALESCE(status,'')) = 'active' THEN contractor_id END) AS active_contractors,
          COALESCE(SUM(${countedValueSql("permits")}), 0) AS total_value,
+         COALESCE(SUM(CASE WHEN permit_number LIKE '%-DM' THEN ${countedValueSql("permits")} ELSE 0 END), 0) AS demolition_value,
          ${LATEST_SOURCE_EVENT_SQL} AS latest_record_date
        FROM permits`,
     ),
     dbFirst(
       env,
-      // 'degraded' (see runScheduledIngest) still ingested data, so it counts
-      // for the "last ingest" label; last_feed_status surfaces it.
+      // The daily city-feed run only: enrichment and sweeps finish later and
+      // made the feed look fresher than it was. 'degraded' (see
+      // runScheduledIngest) still ingested data; last_feed_status surfaces it.
       `/* homepage:last-ingest */
        SELECT end_time,
-         (SELECT status FROM ingest_logs WHERE run_type = 'scheduled' ORDER BY start_time DESC, id DESC LIMIT 1) AS feed_status
+         (SELECT status FROM ingest_logs WHERE run_type = 'scheduled' ORDER BY start_time DESC, id DESC LIMIT 1) AS feed_status,
+         (SELECT MAX(end_time) FROM ingest_logs WHERE run_type = 'contractor_license' AND status = 'success') AS license_check
        FROM ingest_logs
-       WHERE status IN ('success', 'degraded') AND run_type NOT IN ('entity_graph', 'development_sites')
+       WHERE status IN ('success', 'degraded') AND run_type = 'scheduled'
        ORDER BY end_time DESC LIMIT 1`,
     ),
   ]);
@@ -1446,10 +1456,26 @@ export async function getCanonicalStats(env) {
     contractors: Number(stats?.contractors) || 0,
     active_contractors: Number(stats?.active_contractors) || 0,
     total_value: Number(stats?.total_value) || 0,
+    // SDCI puts a redevelopment's whole valuation on its demolition permits, so
+    // the two are reported apart: construction_value + demolition_value = total_value.
+    demolition_value: Number(stats?.demolition_value) || 0,
+    construction_value: (Number(stats?.total_value) || 0) - (Number(stats?.demolition_value) || 0),
     latest_record_date: stats?.latest_record_date || null,
     last_ingest_at: ingest?.end_time || null,
     last_feed_status: ingest?.feed_status || null,
+    last_license_check_at: ingest?.license_check || null,
   };
+}
+
+// Share of permits that name a contractor we could link. Shown beside every
+// contractor ranking, because the rest are owner-performed or unspecified.
+async function getContractorCoverage(env) {
+  const row = await dbFirst(
+    env,
+    `/* contractor-coverage */ SELECT COUNT(*) AS permits, COUNT(contractor_id) AS named FROM permits`,
+  );
+  const permits = Number(row?.permits) || 0;
+  return permits ? Math.round((100 * (Number(row?.named) || 0)) / permits) : null;
 }
 
 export async function getActiveContractors(env) {
@@ -1469,8 +1495,9 @@ export async function getActiveContractors(env) {
 }
 
 export async function buildHomeSnapshot(env) {
-  const [stats, changes, addresses, contractors30d, neighborhoods30d] = await Promise.all([
+  const [stats, contractorCoverage, changes, addresses, contractors30d, neighborhoods30d] = await Promise.all([
     getCanonicalStats(env),
+    getContractorCoverage(env),
     dbAll(
       env,
       `/* homepage:what-changed */
@@ -1524,7 +1551,7 @@ export async function buildHomeSnapshot(env) {
     ),
   ]);
 
-  return { stats, changes, addresses, contractors30d, neighborhoods30d };
+  return { stats, contractorCoverage, changes, addresses, contractors30d, neighborhoods30d };
 }
 
 function transitionLabel(change) {
@@ -1587,8 +1614,10 @@ function renderRanking(rows, type) {
 }
 
 export function renderHomepage(snapshot) {
-  const { stats, changes, addresses, contractors30d, neighborhoods30d } = snapshot;
+  const { stats, contractorCoverage = null, changes, addresses, contractors30d, neighborhoods30d } = snapshot;
   const ingestLabel = stats.last_ingest_at ? formatDate(stats.last_ingest_at, true) : "Unavailable";
+  // A degraded run read the newest permits first; older ones wait for the sweep.
+  const ingestNote = stats.last_feed_status === "degraded" ? " (newest permits first)" : "";
   const recordLabel = stats.latest_record_date ? formatDate(stats.latest_record_date) : "Unavailable";
   const title = "Seattle Construction Permits & Projects — Building Seattle";
   const description = "Search Seattle construction permits, projects, contractor activity, neighborhoods, addresses, and daily SDCI status changes in one public-record database.";
@@ -1603,7 +1632,7 @@ export function renderHomepage(snapshot) {
     },
     {
       q: "How current is the data?",
-      a: "The ingestion pipeline is scheduled daily. This page reports the latest successful ingest separately from the latest permit event date so freshness is not confused with source activity.",
+      a: "The ingestion pipeline is scheduled daily. This page reports the last city-feed update separately from the latest permit event date so freshness is not confused with source activity.",
     },
     {
       q: "What does \u201cpermit value\u201d mean?",
@@ -1638,6 +1667,7 @@ export function renderHomepage(snapshot) {
   return `<!doctype html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -1645,7 +1675,6 @@ export function renderHomepage(snapshot) {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>${escapeHtml(title)}</title>
   <meta name="description" content="${escapeHtml(description)}">
@@ -1701,9 +1730,9 @@ export function renderHomepage(snapshot) {
         <div class="metric-strip" aria-label="Current database metrics">
           <a class="bs-metric" href="/permits?status=active"><span class="bs-metric__value">${escapeHtml(stats.active_permits.toLocaleString("en-US"))}</span><span class="bs-metric__label">active permits</span></a>
           <a class="bs-metric" href="/contractors"><span class="bs-metric__value">${escapeHtml(stats.contractors.toLocaleString("en-US"))}</span><span class="bs-metric__label">contractors linked to permits</span></a>
-          <a class="bs-metric" href="/methodology#value"><span class="bs-metric__value">${escapeHtml(compactMetricMoney(stats.total_value))}</span><span class="bs-metric__label">counted permit value</span></a>
+          <a class="bs-metric" href="/methodology#value"><span class="bs-metric__value">${escapeHtml(compactMetricMoney(stats.construction_value))}</span><span class="bs-metric__label">permit value, excluding demolition</span></a>
         </div>
-        <p class="bs-source freshness">${bsIcon("source", 14)}<span>Seattle SDCI Open Data · Scheduled daily ingest · Last successful ingest <strong>${escapeHtml(ingestLabel)}</strong> · Latest permit event <strong>${escapeHtml(recordLabel)}</strong> · <a href="/methodology">Methodology</a></span></p>
+        <p class="bs-source freshness">${bsIcon("source", 14)}<span>Seattle SDCI Open Data · Scheduled daily ingest · Last city-feed update <strong>${escapeHtml(ingestLabel)}</strong>${ingestNote} · Latest permit event <strong>${escapeHtml(recordLabel)}</strong> · <a href="/methodology">Methodology</a></span></p>
         </aside>
       </div>
     </section>
@@ -1717,10 +1746,10 @@ export function renderHomepage(snapshot) {
 
     <section class="section alt" aria-labelledby="market-heading">
       <div class="container">
-        <div class="section-head"><div><p class="section-kicker">Market activity</p><h2 id="market-heading">Seattle construction activity</h2><p class="section-deck">Explicit rankings with the metric and timeframe shown. Permit values are source-reported declared values, with a demolition valuation SDCI repeats at one address counted once. They are not verified total project costs.</p></div></div>
+        <div class="section-head"><div><p class="section-kicker">Market activity</p><h2 id="market-heading">Seattle construction activity</h2><p class="section-deck">Explicit rankings with the metric and timeframe shown. Permit values are source-reported declared values, with a demolition valuation SDCI repeats at one address counted once. They are not verified total project costs. Demolition permits carry ${escapeHtml(compactMetricMoney(stats.demolition_value))} more, mostly the value of the project replacing the building.</p></div></div>
         <div class="market-grid">
           <article class="market-card"><header><h3>Most active addresses</h3><p>Current active permit count · all active records</p></header>${renderRanking(addresses, "address")}</article>
-          <article class="market-card"><header><h3>Contractors with new active work</h3><p>Active permits applied or issued · past 30 days</p></header>${renderRanking(contractors30d, "contractor")}</article>
+          <article class="market-card"><header><h3>Contractors with new active work</h3><p>Active permits applied or issued · past 30 days${contractorCoverage == null ? "" : ` · ${contractorCoverage}% of all permits name a contractor`}</p></header>${renderRanking(contractors30d, "contractor")}</article>
           <article class="market-card"><header><h3>Neighborhoods with recent activity</h3><p>Permits applied or issued · past 30 days</p></header>${renderRanking(neighborhoods30d, "neighborhood")}</article>
         </div>
         <div class="market-context" aria-labelledby="construction-guide-heading" style="max-width:850px;margin:34px auto 0;color:var(--muted);line-height:1.75">
@@ -1739,15 +1768,15 @@ export function renderHomepage(snapshot) {
           <a class="task" href="/permits?status=active"><strong><span>Find prospective work</span><span aria-hidden="true">→</span></strong><p>Start with active permits, then narrow by neighborhood, project type, contractor, or declared value.</p></a>
           <a class="task" href="/addresses"><strong><span>Research an address</span><span aria-hidden="true">→</span></strong><p>Move from an address into its permit history, related projects, and public-record participants.</p></a>
           <a class="task" href="/neighborhoods"><strong><span>Track a neighborhood</span><span aria-hidden="true">→</span></strong><p>Compare construction activity across Seattle neighborhoods and drill into the supporting permits.</p></a>
-          <a class="task" href="/data"><strong><span>Use the data</span><span aria-hidden="true">→</span></strong><p>Download the dataset or use the public read-only API for your own analysis and workflows.</p></a>
+          <a class="task" href="/data"><strong><span>Use the data</span><span aria-hidden="true">→</span></strong><p>See the public sources behind the site and use the read-only API for your own analysis.</p></a>
         </div>
       </div>
     </section>
 
     <section class="section alt" aria-labelledby="trust-heading">
       <div class="container trust">
-        <div class="trust-copy"><p class="section-kicker">Source &amp; methodology</p><h2 id="trust-heading">Built from Seattle public records</h2><p>Building Seattle organizes Seattle Department of Construction and Inspections records into searchable permits, addresses, projects, contractors, and neighborhoods.</p><p class="trust-note">Permit values are <strong>declared permit values</strong>, not verified total project costs. Site totals count a demolition valuation SDCI repeats at one address once. Some project and entity relationships are inferred from source records and should be read with the methodology in mind.</p><p><a class="text-link" href="/methodology">Read the methodology →</a> &nbsp; <a class="text-link" href="/data">Explore the dataset →</a></p></div>
-        <section class="trust-meta" aria-label="Data freshness"><dl><div><dt>Source</dt><dd>Seattle SDCI Open Data</dd></div><div><dt>Ingest cadence</dt><dd>Scheduled daily</dd></div><div><dt>Last successful ingest</dt><dd>${escapeHtml(ingestLabel)}</dd></div><div><dt>Latest permit event</dt><dd>${escapeHtml(recordLabel)}</dd></div></dl></section>
+        <div class="trust-copy"><p class="section-kicker">Source &amp; methodology</p><h2 id="trust-heading">Built from Seattle public records</h2><p>Building Seattle organizes Seattle Department of Construction and Inspections records into searchable permits, addresses, projects, contractors, and neighborhoods.</p><p class="trust-note">Permit values are <strong>declared permit values</strong>, not verified total project costs. Site totals count a demolition valuation SDCI repeats at one address once. Some project and entity relationships are inferred from source records and should be read with the methodology in mind.</p><p><a class="text-link" href="/methodology">Read the methodology →</a> &nbsp; <a class="text-link" href="/data">See the data sources →</a></p></div>
+        <section class="trust-meta" aria-label="Data freshness"><dl><div><dt>Source</dt><dd>Seattle SDCI Open Data</dd></div><div><dt>Ingest cadence</dt><dd>Scheduled daily</dd></div><div><dt>Last city-feed update</dt><dd>${escapeHtml(ingestLabel)}${ingestNote}</dd></div><div><dt>Latest permit event</dt><dd>${escapeHtml(recordLabel)}</dd></div></dl></section>
       </div>
     </section>
 
@@ -1755,7 +1784,7 @@ export function renderHomepage(snapshot) {
       <div class="container"><div class="section-head"><div><p class="section-kicker">Common questions</p><h2 id="faq-heading">About the data</h2></div></div><div class="faq">
         <details><summary>What can I search on Building Seattle?</summary><div class="answer">Search permit records by address, permit number, contractor, neighborhood, project description, permit type, status, and other fields exposed by the permit browser.</div></details>
         <details><summary>Where does the data come from?</summary><div class="answer">The base records come from Seattle Department of Construction and Inspections public data. Building Seattle cleans, links, and enriches those records into research views.</div></details>
-        <details><summary>How current is the data?</summary><div class="answer">The ingestion pipeline is scheduled daily. This page reports the latest successful ingest separately from the latest permit event date so freshness is not confused with source activity.</div></details>
+        <details><summary>How current is the data?</summary><div class="answer">The ingestion pipeline is scheduled daily. This page reports the last city-feed update separately from the latest permit event date so freshness is not confused with source activity.</div></details>
         <details><summary>What does “permit value” mean?</summary><div class="answer">It is the declared value attached to the permit record. It is not a verified total project cost and may exclude land, design, financing, related permits, later changes, and other project costs.</div></details>
       </div></div>
     </section>
@@ -1775,8 +1804,8 @@ function renderHomeMarkdown(snapshot) {
     "",
     `- ${stats.active_permits.toLocaleString("en-US")} active permits`,
     `- ${stats.contractors.toLocaleString("en-US")} contractors linked to permits`,
-    `- ${compactMetricMoney(stats.total_value)} counted permit value (repeated demolition valuations counted once)`,
-    `- Scheduled daily ingest; last successful ingest: ${stats.last_ingest_at ? formatDate(stats.last_ingest_at, true) : "Unavailable"}`,
+    `- ${compactMetricMoney(stats.construction_value)} declared permit value, excluding demolition permits (${compactMetricMoney(stats.demolition_value)}, repeated valuations counted once)`,
+    `- Scheduled daily ingest; last city-feed update: ${stats.last_ingest_at ? formatDate(stats.last_ingest_at, true) : "Unavailable"}`,
     `- Latest permit event in the dataset: ${stats.latest_record_date ? formatDate(stats.latest_record_date) : "Unavailable"}`,
     "",
     `Search: ${BASE_URL}/permits?q=SEARCH_TERM`,
@@ -2939,6 +2968,7 @@ function renderAlertResult(title, message, status = 200, actionHtml = "") {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -2946,7 +2976,6 @@ function renderAlertResult(title, message, status = 200, actionHtml = "") {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-  <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex, nofollow">
   <title>${escapeHtml(title)} | Building Seattle</title>
@@ -2974,9 +3003,9 @@ function renderAlertResult(title, message, status = 200, actionHtml = "") {
   });
 }
 
-// Public permit API (A4, A7, F2). Anonymous callers get a sample: at most
-// ANON_API_MAX_PER_PAGE slim rows per page and ANON_API_MAX_PAGE pages. An API
-// key (X-API-Key or Authorization: Bearer) unlocks full rows and depth.
+// Public permit API (A4, A7, F2). Callers get at most ANON_API_MAX_PER_PAGE slim
+// rows per page and ANON_API_MAX_PAGE pages. The keyed tier (security.js) still
+// works for internal scripts, but no keys are issued and it is not advertised.
 async function getPermits(request, env, { access = null } = {}) {
   const siteContext = developmentSitesArePublic(env);
   const url = new URL(request.url);
@@ -3004,7 +3033,7 @@ async function getPermits(request, env, { access = null } = {}) {
     return apiErrorResponse(
       tier === "key"
         ? `page must be at most ${limits.maxPage}`
-        : `Anonymous access is limited to the first ${ANON_API_MAX_PAGE} pages. Use an API key for full access, or see ${BASE_URL}/data for the full dataset.`,
+        : `The public API serves the first ${ANON_API_MAX_PAGE} pages. Narrow the filters, or use the city feed linked from ${BASE_URL}/data for bulk data.`,
       403,
     );
   }
@@ -3059,7 +3088,6 @@ async function getPermits(request, env, { access = null } = {}) {
     max_page: limits.maxPage,
     results: tier === "key" ? rows : rows.map(slimPermitRow),
   };
-  if (tier !== "key") body.full_access = `${BASE_URL}/data`;
   return new Response(JSON.stringify(body), {
     headers: {
       ...corsHeaders,
@@ -3220,7 +3248,7 @@ async function renderPermitBrowser(request, env) {
       `SELECT DISTINCT status FROM permits WHERE status IS NOT NULL AND status != '' ORDER BY status ASC`,
     ).all(),
     env.DB.prepare(
-      `SELECT end_time FROM ingest_logs WHERE status IN ('success', 'degraded') AND run_type NOT IN ('entity_graph', 'development_sites') ORDER BY end_time DESC LIMIT 1`,
+      `SELECT end_time FROM ingest_logs WHERE status IN ('success', 'degraded') AND run_type = 'scheduled' ORDER BY end_time DESC LIMIT 1`,
     ).first(),
     getRecentStatusChanges(env, 8),
   ]);
@@ -3306,7 +3334,7 @@ async function renderPermitBrowser(request, env) {
         : `<span style="color:var(--text-muted);">Contractor not linked yet</span>`;
       const address = escapeHtml(displayName(permit.address_display || permit.address) || "Unknown address");
       const addressLink = permit.address_slug
-        ? `<a href="/address/${encodeURIComponent(permit.address_slug)}" style="color:var(--accent);text-decoration:none;font-size:0.78rem;font-weight:650;">Property history &rarr;</a>`
+        ? `<a class="permit-history" href="/address/${encodeURIComponent(permit.address_slug)}" style="color:var(--accent);text-decoration:none;font-size:0.78rem;font-weight:650;">Property history &rarr;</a>`
         : "";
       const permitNumber = escapeHtml(permit.permit_number || "Unknown permit");
       const neighborhoodLabel = escapeHtml(permit.neighborhood || "Seattle");
@@ -3341,6 +3369,7 @@ async function renderPermitBrowser(request, env) {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -3348,7 +3377,6 @@ async function renderPermitBrowser(request, env) {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(browserTitle)}</title>
     <meta name="description" content="Search Seattle building permits, project descriptions, status changes, contractors, valuations, and property history in public SDCI records refreshed daily.">
@@ -3402,6 +3430,7 @@ async function renderPermitBrowser(request, env) {
         .permit-card { background: var(--surface); border: 1px solid var(--border); border-radius: 1rem; padding: 1.25rem; box-shadow: 0 8px 30px rgba(11,41,69, 0.04); }
         .permit-card-top, .permit-footer { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
         .permit-address a { color: var(--primary); text-decoration: none; font-size: 1.1rem; font-weight: 800; }
+        .permit-address a, .permit-history, .permit-contractor a { display: inline-flex; align-items: center; min-height: 28px; }
         .permit-meta, .permit-number, .permit-description { color: var(--text-muted); }
         .permit-description { margin: 0.85rem 0 1rem; line-height: 1.6; }
         .permit-value { font-size: 1.35rem; font-weight: 800; color: var(--primary); }
@@ -3409,6 +3438,7 @@ async function renderPermitBrowser(request, env) {
         @media (max-width: 720px) {
           .permit-card-top, .permit-footer, .results-head, .status-changes-header, .change-card { flex-direction: column; align-items: stretch; }
           .change-status { justify-content: flex-start; min-width: 0; }
+          .permit-card-top .bs-status { align-self: flex-start; }
         }
     </style>
     <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://buildingseattle.com/"},{"@type":"ListItem","position":2,"name":"Permits","item":"https://buildingseattle.com/permits"}]}</script>
@@ -3481,9 +3511,6 @@ async function renderPermitBrowser(request, env) {
             ${cards || emptyResults}
         </section>
         ${totalPages > 1 ? renderPagination(url, page, totalPages, total, permits.length, offset) : ""}
-        <div style="margin:2rem 0;">
-            ${renderDatasetCta({ context: "permits", subject: neighborhood ? `${neighborhood} permits` : "Seattle permits", count: total })}
-        </div>
         <section class="permit-guide" aria-labelledby="permit-guide-heading">
             <h2 id="permit-guide-heading">How to search Seattle permit records</h2>
             <p>Start with a street address, permit number, or contractor, then combine the neighborhood, permit type, and status filters to narrow the public Seattle Department of Construction &amp; Inspections record. Each result surfaces the project description, declared valuation, issue date, current status, and linked property or contractor history. The data is refreshed daily.</p>
@@ -3593,7 +3620,7 @@ export function renderPermitTimeline(permit) {
   // per-cycle City-vs-applicant ownership, so wording stays modest).
   let nextStep = null;
   if (completed || status === "completed") nextStep = "All reviews complete — permit closed out.";
-  else if (issued || status === "active") nextStep = "Permit issued — construction underway.";
+  else if (issued || status === "active") nextStep = "Permit issued. Work is authorized; issuance does not confirm construction has started.";
   else if (readyToIssue) nextStep = "Plan review complete — ready to issue, awaiting final fees/issuance.";
   else if (applied) nextStep = "In City review — awaiting the next action.";
   const nextStepHtml = nextStep
@@ -3899,19 +3926,18 @@ async function renderPermitDetail(permitNumber, env, request) {
   const streetOnly = permit.address ? entStreet(permit.address) : "";
   const titleLocation = streetOnly ? `${smartTitleCase(streetOnly)}, Seattle` : "Seattle";
   const rawTitleHighlight = permitDescriptor || rawWorkText || `${permitType} permit`;
-  // Keep the <title> reasonably tight so it isn't truncated in SERPs: the
-  // work highlight absorbs the overflow, but the brand suffix always ships —
-  // Google truncates long titles for display on its own, so a missing brand
-  // suffix is worse than a slightly long title.
-  // The permit number always ships too: several permits at one address (a
-  // multi-unit site, a building with many tenant improvements) otherwise share
-  // the same address + work-type title and H1.
-  const PERMIT_TITLE_MAX = 100;
-  const brandSuffix = " | Building Seattle";
+  // Address first, permit number last, and the work highlight takes whatever
+  // room is left, so the title survives a search result uncut. The number always
+  // ships: several permits at one address otherwise share a title. The brand is
+  // left off because search engines print the site name on their own.
+  const PERMIT_TITLE_MAX = 70;
   const titlePrefix = `${titleLocation} — `;
   const permitSuffix = permit.permit_number ? ` (#${permit.permit_number})` : "";
-  const highlightBudget = Math.max(20, PERMIT_TITLE_MAX - titlePrefix.length - permitSuffix.length - brandSuffix.length);
-  const pageTitle = `${titlePrefix}${truncateMetaDescription(rawTitleHighlight, highlightBudget)}${permitSuffix}${brandSuffix}`;
+  const highlightBudget = PERMIT_TITLE_MAX - titlePrefix.length - permitSuffix.length;
+  // A very long address leaves no useful room for a highlight, so drop it.
+  const pageTitle = highlightBudget < 12
+    ? `${titleLocation}${permitSuffix}`
+    : `${titlePrefix}${truncateMetaDescription(rawTitleHighlight, highlightBudget)}${permitSuffix}`;
   const safeTitle = escapeHtml(pageTitle);
 
   // Build the meta description with the required facts (permit number/status)
@@ -4058,6 +4084,7 @@ async function renderPermitDetail(permitNumber, env, request) {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -4065,7 +4092,6 @@ async function renderPermitDetail(permitNumber, env, request) {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 	    <title>${safeTitle}</title>
 	    <meta name="description" content="${safeMetaDesc}">
@@ -4364,7 +4390,8 @@ async function getContractors(request, env, { access = null } = {}) {
      ORDER BY active_projects DESC, c.name ASC
      LIMIT 20`,
   );
-  const results = keyed ? rows : rows.map(slimContractorRow);
+  const current = rows.map((row) => withCurrentCredentials(row));
+  const results = keyed ? current : current.map(slimContractorRow);
 
   return new Response(JSON.stringify(results), {
     headers: {
@@ -4391,10 +4418,13 @@ async function getStats(env) {
       active_contractors: stats.active_contractors,
       active_permits: stats.active_permits,
       total_value: stats.total_value,
+      construction_value: stats.construction_value,
+      demolition_value: stats.demolition_value,
       avg_value: Number(avgValue?.avg_value) || 0,
       latest_record_date: stats.latest_record_date,
       last_ingest_at: stats.last_ingest_at,
       last_feed_status: stats.last_feed_status,
+      last_license_check_at: stats.last_license_check_at,
       timestamp: new Date().toISOString(),
     }),
     {
@@ -4411,9 +4441,9 @@ async function getAdminStats(env) {
   // entity_graph rows (rebuild outcomes) are listed in the dashboard log but are not
   // permit ingests: counting them would inflate growth and shift "last run".
   const [lastRun, growth24h, neighborhoods, performance, counts] = await Promise.all([
-    env.DB.prepare("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites') ORDER BY start_time DESC LIMIT 1").first(),
+    env.DB.prepare("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license') ORDER BY start_time DESC LIMIT 1").first(),
     env.DB.prepare(
-      "SELECT SUM(records_added) as added FROM ingest_logs WHERE start_time > datetime('now', '-1 day') AND run_type NOT IN ('entity_graph', 'development_sites')",
+      "SELECT SUM(records_added) as added FROM ingest_logs WHERE start_time > datetime('now', '-1 day') AND run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license')",
     ).first(),
     env.DB.prepare(
       `
@@ -4430,7 +4460,7 @@ async function getAdminStats(env) {
         AVG(strftime('%s', end_time) - strftime('%s', start_time)) as avg_duration,
         COUNT(CASE WHEN status = 'success' THEN 1 END) * 100.0 / COUNT(*) as success_rate
       FROM ingest_logs
-      WHERE run_type NOT IN ('entity_graph', 'development_sites')
+      WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license')
     `,
     ).first(),
     env.DB.prepare(
@@ -4498,6 +4528,7 @@ async function renderAdminDashboard(request, env) {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -4505,7 +4536,6 @@ async function renderAdminDashboard(request, env) {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="robots" content="noindex, nofollow">
     <title>Admin Dashboard | Building Seattle</title>
     ${renderDesignTokens()}
@@ -4581,6 +4611,8 @@ async function renderContractorPage(slug, env, request) {
   }
 }
 
+const COMPLETION_RATE_MIN_CLOSED = 5;
+
 async function renderCuratedContractorPage(contractor, slug, env, request) {
   const canonical = BASE_URL + "/contractor/" + encodeURIComponent(slug);
   const [permits, metrics, marketFocus, projectTypes] = await Promise.all([
@@ -4599,7 +4631,8 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
         SUM(COALESCE(housing_units_removed, 0)) as units_removed,
         COUNT(*) as total_count,
         SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active_count,
-        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_count
+        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_count,
+        SUM(CASE WHEN status IN ('completed', 'expired', 'cancelled', 'canceled') THEN 1 ELSE 0 END) as closed_count
       FROM permits
       WHERE contractor_id = ?
     `,
@@ -4652,7 +4685,12 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
   const permitDays = metrics.avg_permit_days ? Math.round(metrics.avg_permit_days) : "—";
   const buildDays = metrics.avg_build_days ? Math.round(metrics.avg_build_days) : "—";
   const activeProjects = metrics.active_count || 0;
-  const completionRate = metrics.total_count ? Math.round((metrics.completed_count / metrics.total_count) * 100) : 0;
+  // Completed share of closed permits. Open permits say nothing about whether
+  // work gets finished, and a handful of closed ones is too few for a rate.
+  const closedPermits = Number(metrics.closed_count) || 0;
+  const completionRate = closedPermits >= COMPLETION_RATE_MIN_CLOSED
+    ? Math.round((100 * (Number(metrics.completed_count) || 0)) / closedPermits)
+    : null;
   const reviewCycles = metrics.avg_review_cycles != null ? metrics.avg_review_cycles.toFixed(1) : "—";
   const planReviewDays = metrics.avg_plan_review_days != null ? Math.round(metrics.avg_plan_review_days) : "—";
   const correctionsDays = metrics.avg_corrections_days != null ? Math.round(metrics.avg_corrections_days) : "—";
@@ -4669,30 +4707,24 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
   }
 
   const watchlistTurnstileKey = turnstileEnabled(env) ? String(env.TURNSTILE_SITE_KEY || "") : "";
-  const licenseStatusRaw = contractor.license_status ? String(contractor.license_status).trim() : "";
-  const licenseStatusUpper = licenseStatusRaw.toUpperCase();
+  // License status and insurance are published only while recently checked.
+  const credentials = currentCredentials(contractor);
+  const licenseStatusUpper = credentials.status || "";
   const licenseBadgeColor =
     licenseStatusUpper === "ACTIVE"
       ? "var(--success)"
       : licenseStatusUpper === "EXPIRED"
         ? "var(--danger-solid)"
         : "var(--steel)";
-  const insuranceFormatted =
-    Number.isFinite(Number(contractor.insurance_amount)) && Number(contractor.insurance_amount) > 0
-      ? `$${Number(contractor.insurance_amount).toLocaleString()}`
-      : null;
-  const insuranceExpiry = contractor.insurance_expires_date
-    ? new Date(contractor.insurance_expires_date).toLocaleDateString("en-US", {
-        month: "long",
-        day: "numeric",
-        year: "numeric",
-      })
+  const insuranceFormatted = credentials.insuranceAmount ? `$${credentials.insuranceAmount.toLocaleString("en-US")}` : null;
+  const insuranceExpiry = credentials.insuranceExpires
+    ? formatCalendarDate(credentials.insuranceExpires, { month: "long" })
     : null;
   const hasCredentials = Boolean(
     contractor.license_number ||
       contractor.ubi ||
       insuranceFormatted ||
-      contractor.bonding_capacity ||
+      credentials.bond ||
       contractor.years_active ||
       contractor.specialties,
   );
@@ -4700,17 +4732,17 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
     ? `<div class="bs-card">
           <h3 style="margin-top:0">WA L&amp;I Credentials</h3>
           ${
-            licenseStatusRaw
+            licenseStatusUpper
               ? `<div style="display:inline-block;padding:0.25rem 0.75rem;border-radius:999px;background:${licenseBadgeColor};color:var(--surface);font-size:0.75rem;font-weight:700;letter-spacing:0.05em;margin-bottom:1rem">${escapeHtml(licenseStatusUpper)}</div>`
               : ""
           }
           ${contractor.license_number ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">License</span> <span style="font-weight:600;font-family:monospace">${escapeHtml(contractor.license_number)}</span></p>` : ""}
           ${contractor.ubi ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">UBI</span> <span style="font-weight:600;font-family:monospace">${escapeHtml(contractor.ubi)}</span></p>` : ""}
           ${insuranceFormatted ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Insurance</span> <span style="font-weight:600">${escapeHtml(insuranceFormatted)}</span>${insuranceExpiry ? ` <span style="color:var(--text-muted);font-size:0.8125rem">(through ${escapeHtml(insuranceExpiry)})</span>` : ""}</p>` : ""}
-          ${contractor.bonding_capacity ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Bonding</span> <span style="font-weight:600">${escapeHtml(contractor.bonding_capacity)}</span></p>` : ""}
+          ${credentials.bond ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Bonding</span> <span style="font-weight:600">${escapeHtml(credentials.bond)}</span></p>` : ""}
           ${contractor.years_active ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Licensed</span> <span style="font-weight:600">${escapeHtml(countLabel(contractor.years_active, "year"))}</span></p>` : ""}
           ${contractor.specialties ? `<p style="margin:0.5rem 0;font-size:0.9375rem"><span style="color:var(--text-muted)">Specialties</span> <span style="font-weight:500">${escapeHtml(displayName(contractor.specialties))}</span></p>` : ""}
-          <p style="margin:1rem 0 0;font-size:0.75rem;color:var(--text-muted)">Verified via WA Labor &amp; Industries</p>
+          <p style="margin:1rem 0 0;font-size:0.75rem;color:var(--text-muted)">${credentials.fresh ? `Checked with WA Labor &amp; Industries on ${escapeHtml(formatCalendarDate(credentials.checkedAt, { month: "long" }))}. ` : ""}<a href="${LNI_VERIFY_URL}" target="_blank" rel="noopener" style="color:var(--accent)">${credentials.fresh ? "Confirm with L&amp;I" : "Check current license status with L&amp;I"}</a></p>
         </div>`
     : "";
   // displayName also turns SDCI shorthand backslashes ("DSN\\CNST") into
@@ -4787,6 +4819,7 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -4794,11 +4827,10 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(contractorPageTitle)}</title>
     <meta name="description" content="${safeContractorMetaDescription}">
-    <meta name="robots" content="${totalPermits === 0 ? "noindex,follow" : "index,follow,max-image-preview:large"}">
+    <meta name="robots" content="${totalPermits < CONTRACTOR_MIN_INDEXABLE_PERMITS ? "noindex,follow" : "index,follow,max-image-preview:large"}">
     <link rel="canonical" href="${canonical}">
     <meta property="og:title" content="${escapeHtml(contractorPageTitle)}">
     <meta property="og:description" content="${safeContractorMetaDescription}">
@@ -4967,10 +4999,10 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
                 <div class="bs-card" style="position:sticky;top:6rem">
                     <h3>Efficiency Metrics</h3>
                     <div style="display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin:1.5rem 0">
-                        <div class="bs-metric">
+                        ${completionRate == null ? "" : `<div class="bs-metric">
                             <div class="bs-metric__value">${completionRate}%</div>
-                            <div class="bs-metric__label">Completion Rate</div>
-                        </div>
+                            <div class="bs-metric__label">Closed Permits Completed</div>
+                        </div>`}
                         <div class="bs-metric">
                             <div class="bs-metric__value">${activeProjects}</div>
                             <div class="bs-metric__label">Active Permits</div>
@@ -5000,7 +5032,6 @@ async function renderCuratedContractorPage(contractor, slug, env, request) {
                         ${contractor.address ? `<p style="margin:0.5rem 0">Address <span style="font-weight:500">${escapeHtml(displayName(contractor.address))}</span></p>` : ""}
                     </div>` : ""}
                 </div>
-                ${renderDatasetCta({ context: "contractor", subject: `${contractorDisplayName}'s permits`, count: totalPermits })}
             </div>
         </div>
     </div>
@@ -5834,6 +5865,7 @@ function renderEntityDoc({
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -5841,7 +5873,6 @@ function renderEntityDoc({
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(title)}</title>
     <meta name="description" content="${escapeHtml(metaDescription)}">
@@ -6048,6 +6079,7 @@ async function renderEntityHubPage(type, env, request) {
   const state = buildEntityHubState(type, request);
   const query = buildEntityHubQuery(type, state);
   const freshnessPromise = getDataFreshness(env);
+  const coveragePromise = type === "contractors" ? getContractorCoverage(env) : null;
   let items = [];
   try {
     const result = await env.DB.prepare(query.sql).bind(...query.binds).all();
@@ -6072,6 +6104,10 @@ async function renderEntityHubPage(type, env, request) {
   // Site-wide source freshness, the same value every hub and insight page
   // shows, instead of the newest item on this page (which differed per page).
   const updatedThrough = (await freshnessPromise)?.updated_through || null;
+  const coverage = await coveragePromise;
+  const intro = coverage == null
+    ? config.intro
+    : `${config.intro} Only ${coverage}% of permits name a contractor; owner-performed and unspecified work is not counted.`;
   const canonicalPath = state.hasFilters ? `/${type}` : hubUrl(type, state, state.page);
   const canonical = `${BASE_URL}${canonicalPath}`;
   const itemList = items.map((item, index) => ({
@@ -6115,7 +6151,7 @@ async function renderEntityHubPage(type, env, request) {
       .hub-filters input::placeholder{color:var(--text-muted);font-weight:400}.hub-filters input:not(:placeholder-shown),.hub-filters select{font-weight:500}.hub-filters .ent-link{display:inline-flex;align-items:center;height:2.75rem}.hub-filters button{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:750;cursor:pointer}
     </style>
     <nav aria-label="Breadcrumb" style="font-size:0.8125rem;margin-bottom:1.25rem;"><a class="ent-link" href="/">Home</a> / ${escapeHtml(config.title)}</nav>
-    <header style="max-width:800px;margin-bottom:2rem;"><h1>${escapeHtml(config.title)}</h1><p style="font-size:1.08rem;color:var(--text-muted);line-height:1.7;">${escapeHtml(config.intro)}</p></header>
+    <header style="max-width:800px;margin-bottom:2rem;"><h1>${escapeHtml(config.title)}</h1><p style="font-size:1.08rem;color:var(--text-muted);line-height:1.7;">${escapeHtml(intro)}</p></header>
     ${renderEntityHubFilters(type, state)}
     ${items.length ? `<p style="color:var(--text-muted);">Page ${state.page}: showing ${items.length} ${config.itemLabel} from current public permit records.</p><section style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:1rem;">${cards}</section>${pagination}` : `<div class="bs-card"><h2>No matching ${escapeHtml(config.itemLabel)}</h2><p>No ${escapeHtml(config.itemLabel)} match these filters. <a class="ent-link" href="/${type}">View all ${escapeHtml(config.itemLabel)}</a></p></div>`}
     ${renderDataTrustNote(updatedThrough, "Hub rankings aggregate public permit records; declared value is not verified project cost.")}`;
@@ -7953,7 +7989,7 @@ async function getContractorScorecardStats(env) {
 
 async function renderContractorsPage(env) {
   const canonical = `${BASE_URL}/insights/contractors`;
-  const [data, freshness] = await Promise.all([getContractorScorecards(env), getDataFreshness(env)]);
+  const [data, freshness, coverage] = await Promise.all([getContractorScorecards(env), getDataFreshness(env), getContractorCoverage(env)]);
   const hasData = data.top_by_permits.length > 0;
 
   const title = "Seattle's Most Active Contractors — Permit Scorecards";
@@ -8018,7 +8054,7 @@ async function renderContractorsPage(env) {
         ${entStat("With permits", data.totals.active_contractors.toLocaleString())}
         ${entStat("Attributed permits", data.totals.attributed_permits.toLocaleString())}
       </div>
-      <p class="pr-note">Attribution comes from the contractor field on each permit, so owner-builder and unspecified permits are not counted here. Value reflects declared permit value, not final construction cost. Median review speed is a rough proxy for process experience — repeat filers tend to clear Seattle review faster.</p>
+      <p class="pr-note">Attribution comes from the contractor field on each permit, so owner-builder and unspecified permits are not counted here${coverage == null ? "" : ` (${coverage}% of permits name a contractor)`}. Value reflects declared permit value, not final construction cost. Median review speed is a rough proxy for process experience — repeat filers tend to clear Seattle review faster.</p>
     </div>
     <div class="ent-grid">
       <div class="bs-card">
@@ -8862,7 +8898,6 @@ async function renderAddressPage(slug, env, request) {
         ${projectsHtml ? `<div class="bs-card"><h3>Inferred projects</h3>${projectsHtml}</div>` : ""}
         ${participantsHtml ? `<div class="bs-card"><h3>Contractors &amp; participants</h3>${participantsHtml}</div>` : ""}
         ${relatedHtml ? `<div class="bs-card"><h3>Nearby addresses${neighborhood ? ` in ${escapeHtml(neighborhood.name)}` : ""}</h3>${relatedHtml}<p style="margin:0.75rem 0 0;font-size:0.85rem;"><a class="ent-link" href="/addresses${neighborhood ? `?neighborhood=${encodeURIComponent(neighborhood.name)}` : ""}">All addresses${neighborhood ? ` in ${escapeHtml(neighborhood.name)}` : ""} &rarr;</a></p></div>` : ""}
-        ${renderDatasetCta({ context: "address", subject: `the permits at ${entStreet(display) || display}`, count: permitCount })}
       </div>
     </div>`;
 
@@ -9074,7 +9109,6 @@ async function renderProjectPage(slug, env, request) {
           <h3>About this project</h3>
           <p style="font-size:0.85rem;color:var(--text-muted);margin:0;">This project was inferred by grouping related permits at the same address.${project.confidence_score != null ? ` A match confidence of ${escapeHtml(project.confidence_score)}/100 reflects how strongly the permits appear to belong to a single effort.` : ""}${project.address_slug ? ` <a class="ent-link" href="/address/${encodeURIComponent(project.address_slug)}">Every permit at ${escapeHtml(projectAddress)}</a>.` : ""}</p>
         </div>
-        ${renderDatasetCta({ context: "project", subject: "this project's permits", count: permits.length })}
       </div>
     </div>`;
 
@@ -9277,7 +9311,6 @@ async function renderNeighborhoodPage(slug, env, request) {
           )}
           ${topAddresses.length ? viewAll(`/addresses?neighborhood=${nbFilter}`, `All addresses in ${escapeHtml(nb.name)}`) : ""}
         </div>
-        ${renderDatasetCta({ context: "neighborhood", subject: `${nb.name} permits`, count: permitCount })}
       </div>
     </div>`;
 
@@ -9378,7 +9411,6 @@ async function renderOrgContractorPage(slug, env, request) {
   // noindex and out of the sitemap; only trade roles are published. When a
   // curated contractor publishes the same company under another slug, that
   // page is the canonical one.
-  const noindex = !Number(indexPolicy?.has_role);
   const canonical = indexPolicy?.curated_slug
     ? `${BASE_URL}/contractor/${encodeURIComponent(indexPolicy.curated_slug)}`
     : selfUrl;
@@ -9396,6 +9428,8 @@ async function renderOrgContractorPage(slug, env, request) {
   const totalValue = valueRow ? Number(valueRow.total) || 0 : 0;
   const shownPermits = permits.length;
   const totalPermits = countRow ? Math.max(Number(countRow.permit_count) || 0, shownPermits) : shownPermits;
+  // A one-permit page only repeats that permit's own page.
+  const noindex = !Number(indexPolicy?.has_role) || totalPermits < CONTRACTOR_MIN_INDEXABLE_PERMITS;
   const activeCount = countRow
     ? Number(countRow.active_count) || 0
     : permits.filter((p) => ["active", "pending", "new"].includes(p.status)).length;
@@ -9495,7 +9529,6 @@ async function renderOrgContractorPage(slug, env, request) {
             "",
           )}
         </div>` : ""}
-        ${renderDatasetCta({ context: "contractor", subject: `${name}'s permits`, count: totalPermits })}
       </div>
     </div>`;
 
@@ -9536,6 +9569,20 @@ async function logIngest(
       end_time.toISOString().replace("T", " ").split(".")[0],
     )
     .run();
+}
+
+// Daily WA L&I check (contractor_license.js), logged like every other run.
+async function runLicenseRefresh(env) {
+  const start_time = new Date();
+  const base = { run_type: "contractor_license", source: "wa_lni" };
+  try {
+    const { licenses, checked } = await refreshContractorLicenses(env);
+    logInfo("contractor_license_refresh", { licenses, checked });
+    await logIngest(env, { ...base, status: "success", records_updated: checked, start_time, end_time: new Date() });
+  } catch (error) {
+    logError("contractor_license_refresh_failed", error);
+    await logIngest(env, { ...base, status: "error", error_message: formatErrorMessage(error), start_time, end_time: new Date() });
+  }
 }
 
 // Scheduled base-feed ingest. Pure feed logic (queries, cursors, retries,
@@ -10293,6 +10340,7 @@ async function ingestPermitEnrichmentBatch(request, env) {
           bonding_capacity = COALESCE(excluded.bonding_capacity, contractors.bonding_capacity),
           insurance_amount = COALESCE(excluded.insurance_amount, contractors.insurance_amount),
           insurance_expires_date = COALESCE(excluded.insurance_expires_date, contractors.insurance_expires_date),
+          ${LICENSE_STAMP_ON_UPSERT_SQL},
           updated_at = CURRENT_TIMESTAMP
       `,
       ).bind(
@@ -10522,6 +10570,7 @@ async function ingestContractorBatch(request, env) {
           bonding_capacity = COALESCE(excluded.bonding_capacity, contractors.bonding_capacity),
           insurance_amount = COALESCE(excluded.insurance_amount, contractors.insurance_amount),
           insurance_expires_date = COALESCE(excluded.insurance_expires_date, contractors.insurance_expires_date),
+          ${LICENSE_STAMP_ON_UPSERT_SQL},
           updated_at = CURRENT_TIMESTAMP
       `,
       ).bind(
@@ -10631,7 +10680,7 @@ function renderApiSpecObject() {
       title: "Building Seattle API",
       version: "1.0.0",
       description:
-        "Read-only access to aggregated Seattle construction permit and contractor data. Anonymous access returns a sample (/api/permits: up to 25 summary rows per page, first 10 pages); send an X-API-Key header for full rows and paging.",
+        "Read-only access to aggregated Seattle construction permit and contractor data. /api/permits returns up to 25 summary rows per page for the first 10 pages. For bulk data use the City of Seattle feed.",
     },
     servers: [{ url: BASE_URL }],
     paths: {
@@ -10654,8 +10703,8 @@ function renderApiSpecObject() {
             {
               name: "per_page",
               in: "query",
-              schema: { type: "integer", minimum: 1, maximum: 100, default: 50 },
-              description: "Results per page. Anonymous callers are capped at 25 and the first 10 pages.",
+              schema: { type: "integer", minimum: 1, maximum: 25, default: 25 },
+              description: "Results per page, up to 25, for the first 10 pages.",
             },
           ],
           responses: {
@@ -10696,7 +10745,7 @@ function renderApiSpecObject() {
           summary: "List contractors ranked by active project count (top 20).",
           responses: {
             200: {
-              description: "Contractor records, each including an active_projects count. phone and email are included only with an API key.",
+              description: "Contractor records, each including an active_projects count. License fields are null unless checked with WA L&I in the last few days.",
               content: { "application/json": { schema: { type: "array", items: { type: "object" } } } },
             },
           },
@@ -10777,6 +10826,7 @@ function renderApiDocs() {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -10784,7 +10834,6 @@ function renderApiDocs() {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(title)}</title>
     <meta name="description" content="${escapeHtml(description)}">
@@ -10833,10 +10882,10 @@ function renderApiDocs() {
         <h1>API Documentation</h1>
         <p class="lede">Read-only JSON access to aggregated Seattle construction permit and contractor data. No authentication required. Base URL <code>${BASE_URL}</code>.</p>
         <h2>Endpoints</h2>
-        ${endpoint("GET", "/api/permits", "Query permits with optional filters and pagination. Returns { total, page, per_page, results[] }.", [param("neighborhood", "Filter by neighborhood."), param("type", "Filter by permit type."), param("status", "Filter by permit status."), param("q", "Free-text search across address, description, permit number, neighborhood, and contractor name."), param("page", "Page number (default 1). Anonymous callers can read the first 10 pages."), param("per_page", "Results per page (1-100 with an API key, default 50; anonymous callers get at most 25 summary rows). Send an X-API-Key header for full rows.")].join(""))}
+        ${endpoint("GET", "/api/permits", "Query permits with optional filters and pagination. Returns { total, page, per_page, results[] }.", [param("neighborhood", "Filter by neighborhood."), param("type", "Filter by permit type."), param("status", "Filter by permit status."), param("q", "Free-text search across address, description, permit number, neighborhood, and contractor name."), param("page", "Page number (default 1), up to 10."), param("per_page", "Results per page (1-25, default 25). For bulk data use the City of Seattle feed.")].join(""))}
         <p>Permit results include six nullable development-site fields: <code>development_site_id</code>, <code>development_site_sqft</code>, <code>development_site_status</code>, <code>development_site_source_updated_at</code>, <code>development_site_fetched_at</code>, and <code>development_site_geometry_url</code>. Source dates may be unknown. The existing <code>parcel_number</code> is an SDCI property reference, usually a development-site ID.</p>
         ${endpoint("GET", "/api/development-sites/{id}/geometry", "Current boundary as a GeoJSON Feature with source attribution and UTC timestamps. Returns 404 without a usable boundary. Geometry links are live: they may change or disappear after refresh and do not freeze the boundary to a CSV export date.", param("id", "SDCI development-site ID, such as DV0025961."))}
-        ${endpoint("GET", "/api/contractors", "List the top 20 contractors ranked by active project count. Each record includes an active_projects count; phone and email need an API key.", "")}
+        ${endpoint("GET", "/api/contractors", "List the top 20 contractors ranked by active project count. Each record includes an active_projects count. License fields are null unless checked with WA L&amp;I in the last few days.", "")}
         ${endpoint("GET", "/api/stats", "Aggregate counts and permit value totals for the dashboard.", "")}
         <h2>Machine-readable resources</h2>
         <div class="resources">
@@ -10998,14 +11047,15 @@ function contractorMarkdown(contractor, { permits, activeProjects, completionRat
     })
     .join("\n");
   const detail = (label, value) => (value ? `- **${label}:** ${value}` : null);
+  const credentials = currentCredentials(contractor);
   const meta = [
     detail("Specialty", contractor.specialty),
     detail("Phone", contractor.phone),
     detail("Email", contractor.email),
     detail("Website", contractor.website),
-    detail("License status", contractor.license_status),
+    credentials.status ? `- **License status:** ${credentials.status} (WA L&I, checked ${formatCalendarDate(credentials.checkedAt)})` : null,
     `- **Active projects:** ${activeProjects}`,
-    `- **Completion rate:** ${completionRate}%`,
+    completionRate == null ? null : `- **Closed permits completed:** ${completionRate}%`,
   ].filter(Boolean);
   return `# ${contractor.name}
 
@@ -11025,21 +11075,21 @@ function renderLlmsTxt() {
   const lines = [
     "# Building Seattle",
     "",
-    "> Building Seattle tracks every construction permit in Seattle — applications,",
-    "> issuance, plan-review timelines, contractors, neighborhoods, and housing",
-    "> units — built from daily City of Seattle SDCI open-data feeds.",
+    `> Building Seattle tracks City of Seattle building permits applied for since ${formatCalendarDate(COVERAGE_FROM, { month: "long" })}:`,
+    "> applications, issuance, plan-review timelines, contractors, neighborhoods, and",
+    "> housing units, built from the daily SDCI open-data feed. It is not the full archive.",
     "",
     "## Data & methodology",
-    `- ${BASE_URL}/data — datasets, downloads, and licensing`,
+    `- ${BASE_URL}/data — data sources, coverage, and access`,
     `- ${BASE_URL}/methodology — how permits are cleaned, clustered, and scored`,
     `- ${BASE_URL}/about — about the project`,
     "",
     "## Programmatic pages",
     `- ${BASE_URL}/permits — search and browse all permits (detail: /permits/{permit_number})`,
-    `- ${BASE_URL}/contractors — contractor rankings (detail: /contractors/{slug})`,
-    `- ${BASE_URL}/neighborhoods — neighborhood stats (detail: /neighborhoods/{slug})`,
-    `- ${BASE_URL}/projects — clustered multi-permit projects`,
-    `- ${BASE_URL}/addresses — permit history by address`,
+    `- ${BASE_URL}/contractors — contractor rankings (detail: /contractor/{slug})`,
+    `- ${BASE_URL}/neighborhoods — neighborhood stats (detail: /neighborhood/{slug})`,
+    `- ${BASE_URL}/projects — clustered multi-permit projects (detail: /project/{slug})`,
+    `- ${BASE_URL}/addresses — permit history by address (detail: /address/{slug})`,
     "",
     "## Insights",
     `- ${BASE_URL}/insights — analysis hub`,
@@ -11240,8 +11290,8 @@ const SITEMAP_SECTIONS = {
       ORDER BY pr.slug
       LIMIT ? OFFSET ?`,
   },
-  // Curated contractors with at least one permit (zero-permit ones render
-  // noindex), plus people_orgs in PUBLISHED_ORGS_CTE: a trade role
+  // Curated contractors with CONTRACTOR_MIN_INDEXABLE_PERMITS or more (thinner
+  // ones render noindex), plus people_orgs in PUBLISHED_ORGS_CTE: a trade role
   // (contractor/architect, not private owners/applicants), a slug the curated
   // table does not own, and no curated twin under another slug.
   contractors: {
@@ -11257,11 +11307,12 @@ const SITEMAP_SECTIONS = {
         FROM (
           SELECT c.slug, c.updated_at AS lastmod
           FROM contractors c
-          WHERE EXISTS (SELECT 1 FROM permits cp WHERE cp.contractor_id = c.id)
+          WHERE ${CONTRACTOR_INDEXABLE_SQL}
           UNION ALL
           SELECT c.slug, COALESCE(p.updated_at, p.last_enriched_at, p.issued_date, p.created_at) AS lastmod
           FROM contractors c
           JOIN permits p ON p.contractor_id = c.id
+          WHERE ${CONTRACTOR_INDEXABLE_SQL}
           UNION ALL
           SELECT o.slug, o.updated_at AS lastmod
           FROM published_orgs o
@@ -11279,11 +11330,12 @@ const SITEMAP_SECTIONS = {
       FROM (
         SELECT c.slug, c.updated_at AS lastmod
         FROM contractors c
-        WHERE EXISTS (SELECT 1 FROM permits cp WHERE cp.contractor_id = c.id)
+        WHERE ${CONTRACTOR_INDEXABLE_SQL}
         UNION ALL
         SELECT c.slug, COALESCE(p.updated_at, p.last_enriched_at, p.issued_date, p.created_at) AS lastmod
         FROM contractors c
         JOIN permits p ON p.contractor_id = c.id
+        WHERE ${CONTRACTOR_INDEXABLE_SQL}
         UNION ALL
         SELECT o.slug, o.updated_at AS lastmod
         FROM published_orgs o
@@ -11580,6 +11632,7 @@ async function renderMethodologyPage(env) {
       <h2>Values, units, and completion</h2>
       <p><strong>Declared permit value is not verified project cost.</strong> It can omit land, design, financing, owner-provided work, later changes, or portions filed under related permits.</p>
       <p><strong>Repeated demolition valuations are counted once in totals.</strong> SDCI often attaches a redevelopment's whole valuation to each of its demolition permits; twelve demolition permits at 4747 30th Ave NE each declare $129,000,000. When a demolition permit's value matches another permit at the same address, totals, rankings and project values count it once. Each permit's own page keeps the value SDCI declared, and construction permits are never de-duplicated, since identical values there are usually separate buildings.</p>
+      <p><strong>Demolition value is reported apart.</strong> A demolition permit usually carries the value of the project that replaces the building, not the cost of tearing it down. The homepage figure therefore excludes demolition permits, and <a class="ent-link" href="/api/stats">/api/stats</a> gives both parts. Rankings still use the combined counted value.</p>
       <p><strong>A permit record is not a completed project or dwelling.</strong> One property can have several related permits, and applied, issued, active, expired, and completed records represent different stages. Housing-unit fields are presented as reported and can be incomplete or revised.</p>
     </section>
     <section class="bs-card">
@@ -11588,7 +11641,7 @@ async function renderMethodologyPage(env) {
     </section>
     <section class="bs-card">
       <h2>Corrections and reuse</h2>
-      <p>Use the official SDCI detail link when a decision depends on a single permit. For bulk research, the <a class="ent-link" href="/data">dataset page</a> and <a class="ent-link" href="/api-docs">public API documentation</a> describe reusable access paths.</p>
+      <p>Use the official SDCI detail link when a decision depends on a single permit. For bulk research, use the city's own feed; the <a class="ent-link" href="/data">data page</a> links it and the <a class="ent-link" href="/api-docs">API documentation</a> covers this site's read-only API.</p>
     </section>`;
   return new Response(
     renderEntityDoc({ title, description, canonical, jsonLd, noindex: false, body, activeNav: "data" }),
@@ -11646,7 +11699,7 @@ function renderAlertsLandingPage() {
           <ul style="margin:0;padding-left:1.25rem;">
             <li>Alerts for completed, expired or canceled permits: there is no next status to report, so those pages don't offer one.</li>
             <li>Marketing email. The address is used for the alerts you confirmed.</li>
-            <li>Alerts for a whole contractor, address or neighborhood. Alerts follow one permit at a time for now.</li>
+            <li>Status-change emails for a whole contractor, address or neighborhood. To hear about new permits instead, use the Watch box on that contractor, address or neighborhood page.</li>
           </ul>
         </section>
       </div>
@@ -11658,11 +11711,6 @@ function renderAlertsLandingPage() {
         <section class="bs-card">
           <h3>Your data</h3>
           <p style="margin:0;font-size:0.9rem;color:var(--text-muted);">We store your email address, the permit you follow and the dates you confirmed or unsubscribed. See the <a class="ent-link" href="/privacy">privacy notice</a>.</p>
-        </section>
-        <section class="bs-card">
-          <h3>Need every permit at once?</h3>
-          <p style="margin:0 0 0.5rem;font-size:0.9rem;color:var(--text-muted);">The downloadable dataset has ${DATASET_RELEASE.records.toLocaleString("en-US")} permits in one CSV.</p>
-          <a class="ent-link" href="/data?utm_source=buildingseattle&amp;utm_medium=site&amp;utm_campaign=alerts_page">See the dataset &rarr;</a>
         </section>
       </div>
     </div>`;
@@ -11716,7 +11764,7 @@ function renderPrivacyPage() {
     </section>
     <section class="bs-card">
       <h2>Third parties</h2>
-      <p>Permit pages embed a Google Maps view, so your browser requests map tiles from Google when you open one. Dataset purchases are handled by Gumroad under its own privacy policy; we receive the order details Gumroad shares with sellers.</p>
+      <p>Permit pages embed a Google Maps view, so your browser requests map tiles from Google when you open one.</p>
     </section>
     <section class="bs-card">
       <h2>Permit records</h2>
@@ -11775,6 +11823,7 @@ function renderAboutPage() {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -11782,7 +11831,6 @@ function renderAboutPage() {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(title)}</title>
     <meta name="description" content="${escapeHtml(description)}">
@@ -11864,10 +11912,10 @@ function renderAboutPage() {
                 </ul>
 
                 <h2>Coverage</h2>
-                <p>Building Seattle covers building permits for addresses within the City of Seattle, sourced from SDCI's public open-data feed. It does not cover the rest of King County or other cities in the metro area. The site holds recent permit activity rather than the city's full historical archive; the current downloadable dataset (release ${escapeHtml(DATASET_RELEASE.version)}) covers applications dated ${escapeHtml(formatCalendarDate(DATASET_RELEASE.appliedFrom, { month: "long" }))} to ${escapeHtml(formatCalendarDate(DATASET_RELEASE.appliedThrough, { month: "long" }))}. Permit types include commercial, residential, industrial, demolition, and more.</p>
+                <p>Building Seattle covers building permits for addresses within the City of Seattle, sourced from SDCI's public open-data feed. It does not cover the rest of King County or other cities in the metro area. The site holds recent permit activity rather than the city's full historical archive; it covers applications dated ${escapeHtml(formatCalendarDate(COVERAGE_FROM, { month: "long" }))} onward. Permit types include commercial, residential, industrial, demolition, and more.</p>
 
                 <h2>Get in touch</h2>
-                <p>Building Seattle is an independent project. For questions, corrections, or data inquiries, email <a href="mailto:${SITE_CONTACT_EMAIL}">${SITE_CONTACT_EMAIL}</a>. The <a href="/privacy">privacy notice</a> explains what the site collects.</p>
+                <p>Building Seattle is an independent project. For questions or corrections, email <a href="mailto:${SITE_CONTACT_EMAIL}">${SITE_CONTACT_EMAIL}</a>. The <a href="/privacy">privacy notice</a> explains what the site collects.</p>
 
                 <div style="display:flex;gap:1rem;margin-top:2.5rem;flex-wrap:wrap;">
                     <a href="/permits" class="btn" style="display:inline-flex;align-items:center;justify-content:center;padding:0.75rem 1.5rem;border-radius:0.5rem;font-weight:600;text-decoration:none;background:var(--accent);color:var(--on-accent);">Browse Live Permits</a>
@@ -11885,235 +11933,74 @@ function renderAboutPage() {
   });
 }
 
-const GUMROAD_PRODUCT_URL = "https://buildingseattle.gumroad.com/l/seattle-permits";
-const GUMROAD_UTM = "utm_source=buildingseattle&utm_medium=site&utm_campaign=data_page";
+// GET /data: what the site holds, where it comes from and how to read it. The
+// site sells nothing; bulk users are sent to the city's own feed.
+const CITY_FEED_PAGE = "https://data.seattle.gov/Permitting/Building-Permits/76t5-zqzr";
 
-// /data sells the shipped release, so every figure here comes from
-// DATASET_RELEASE (site_content.js, mirrored from gumroad/VERSION.txt), not
-// live D1 counts, which drift from the file buyers download.
-async function renderDataPage(env) {
-  const release = DATASET_RELEASE;
-  // With site context switched off, the development-site columns are withheld.
-  const datasetColumnCount = developmentSitesArePublic(env)
-    ? release.columns
-    : release.columns - DEVELOPMENT_SITE_FIELDS.length;
+function renderDataPage() {
   const canonical = `${BASE_URL}/data`;
-  const coverage = `${formatCalendarDate(release.appliedFrom, { month: "long" })} to ${formatCalendarDate(release.appliedThrough, { month: "long" })}`;
-  const exportDate = formatCalendarDate(release.exportDate, { month: "long" });
-  const recordCount = release.records.toLocaleString("en-US");
-  const contractorCount = release.contractors.toLocaleString("en-US");
-  const valueLabel = compactMetricMoney(release.countedValue);
-  const title = "Seattle Permit Dataset — CSV Download | Building Seattle";
-  const description = `${recordCount} Seattle SDCI building permits applied ${formatMonthYear(release.appliedFrom)}–${formatMonthYear(release.appliedThrough)}, in one ${datasetColumnCount}-column CSV with contractor licenses and review timing. Free sample.`;
-  const buyUrl = `${GUMROAD_PRODUCT_URL}?${GUMROAD_UTM}`;
-  const socialImage = `${BASE_URL}/social/insight.png`;
+  const since = formatCalendarDate(COVERAGE_FROM, { month: "long" });
+  const title = "Seattle Permit Data: Sources, Coverage & API | Building Seattle";
+  const description = `Building Seattle's sources and coverage: City of Seattle building permits applied for since ${since}, and how to search or read them for free.`;
   const jsonLd = JSON.stringify({
     "@context": "https://schema.org",
     "@graph": [
       {
         "@type": "Dataset",
-        name: "Seattle construction permit dataset",
+        name: "Building Seattle construction permit records",
         description,
         url: canonical,
-        version: release.version,
-        dateModified: release.exportDate,
-        temporalCoverage: `${release.appliedFrom}/${release.appliedThrough}`,
+        temporalCoverage: `${COVERAGE_FROM}/..`,
         creator: { "@type": "Organization", name: "Building Seattle", url: `${BASE_URL}/` },
         spatialCoverage: { "@type": "Place", name: "Seattle, Washington" },
-        isAccessibleForFree: false,
-        isBasedOn: "https://data.seattle.gov/",
-      },
-      {
-        "@type": "Product",
-        name: "Building Seattle permit dataset",
-        description,
-        url: canonical,
-        brand: { "@type": "Organization", name: "Building Seattle" },
-        offers: {
-          "@type": "AggregateOffer",
-          priceCurrency: "USD",
-          lowPrice: "49",
-          highPrice: "89",
-          offerCount: 2,
-          availability: "https://schema.org/InStock",
-          url: buyUrl,
-        },
+        isAccessibleForFree: true,
+        isBasedOn: SDCI_PERMIT_URL,
       },
       {
         "@type": "BreadcrumbList",
         itemListElement: [
           { "@type": "ListItem", position: 1, name: "Home", item: `${BASE_URL}/` },
-          { "@type": "ListItem", position: 2, name: "Permit dataset", item: canonical },
+          { "@type": "ListItem", position: 2, name: "Data", item: canonical },
         ],
       },
     ],
-  }).replaceAll("<", "\\u003c");
-
-  const yes = `<span aria-label="Included">&#10003;</span>`;
-  const no = `<span aria-label="Not included" style="color:var(--text-muted);">&mdash;</span>`;
-  const tierRows = [
-    [`Permit CSV: ${recordCount} records, ${datasetColumnCount} columns`, yes, yes],
-    ["Data dictionary (every column documented)", yes, yes],
-    [`Contractor CSV: ${contractorCount} contractors with licenses, specialties, permit counts and values`, no, yes],
-    ["Python refresh script (standard library only) to pull newer records yourself", no, yes],
-    ["Later releases pushed to your Gumroad library", yes, yes],
-  ];
-
-  const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  ${themeBootScript()}
-  <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/brand/tokens.css">
-  <link rel="stylesheet" href="/brand/bundle.css">
-  <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${escapeHtml(title)}</title>
-    <meta name="description" content="${escapeHtml(description)}">
-    <meta name="robots" content="index,follow,max-image-preview:large">
-    <link rel="canonical" href="${canonical}">
-    <meta property="og:title" content="Seattle Construction Permit Dataset | Building Seattle">
-    <meta property="og:description" content="${escapeHtml(description)}">
-    <meta property="og:type" content="website">
-    <meta property="og:url" content="${canonical}">
-    <meta property="og:image" content="${socialImage}">
-    <meta property="og:image:type" content="image/png">
-    <meta property="og:image:width" content="1200">
-    <meta property="og:image:height" content="630">
-    <meta property="og:image:alt" content="Seattle construction permit dataset — Building Seattle">
-    <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:title" content="Seattle Construction Permit Dataset | Building Seattle">
-    <meta name="twitter:description" content="${escapeHtml(description)}">
-    <meta name="twitter:image" content="${socialImage}">
-    <link rel="icon" href="/favicon.ico" sizes="32x32" type="image/png">
-    <link rel="manifest" href="/site.webmanifest">
-    ${renderDesignTokens()}
-    <script type="application/ld+json">${jsonLd}</script>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { font-family:var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif); background: var(--bg-alt); color: var(--text); line-height: 1.7; }
-        .container { box-sizing: content-box; max-width: var(--container-max); margin: 0 auto; padding: 0 1.5rem; }
-        .hero { background: var(--brand-navy); color: white; padding: 5rem 0 3rem; margin-bottom: 3rem; }
-        .hero h1 { font-size: 2.5rem; font-weight: 800; margin-bottom: 1rem; }
-        .hero p { font-size: 1.15rem; opacity: 0.85; max-width: 680px; }
-        .content { max-width: 780px; margin: 0 auto; padding-bottom: 4rem; }
-        .content h2 { font-size: 1.5rem; font-weight: 700; margin: 2.5rem 0 1rem; color: var(--primary); }
-        .content p { color: var(--text-muted); font-size: 1.05rem; margin-bottom: 1.25rem; }
-        .content ul { color: var(--text-muted); font-size: 1.05rem; margin: 0 0 1.5rem 1.5rem; }
-        .content li { margin-bottom: 0.5rem; }
-        .content strong { color: var(--text); }
-        .content a { color: var(--accent); font-weight: 600; text-decoration: none; }
-        .content a:hover { text-decoration: underline; }
-        .content a.bs-btn { font-weight: 600; text-decoration: none; }
-        .content a.bs-btn--primary { color: var(--on-accent); }
-        .content a.bs-btn--secondary { color: var(--ink); }
-        .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1rem; margin: 2rem 0 0.75rem; }
-        .stat-card { background: var(--bg); border: 1px solid var(--border); border-radius: 1rem; padding: 1.5rem; text-align: center; }
-        .stat-card .num { font-size: 2rem; font-weight: 800; color: var(--accent); }
-        .stat-card .label { font-size: 0.85rem; color: var(--text-muted); margin-top: 0.25rem; }
-        .release-note { font-size: 0.9rem !important; }
-        .tier-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.5rem; margin: 2rem 0; }
-        .tier-card { background: var(--bg); border: 1px solid var(--border); border-radius: 1rem; padding: 2rem; }
-        .tier-card.featured { border-color: var(--accent); box-shadow: 0 4px 24px rgba(0,0,0,0.06); }
-        .tier-card h3 { font-size: 1.25rem; font-weight: 700; color: var(--primary); }
-        .tier-card .price { font-size: 2.25rem; font-weight: 800; color: var(--text); margin: 0.5rem 0 1rem; }
-        .tier-card ul { margin-left: 1.25rem; }
-        .tier-table { width: 100%; border-collapse: collapse; background: var(--bg); border: 1px solid var(--border); border-radius: 1rem; font-size: 0.95rem; }
-        .tier-table th, .tier-table td { padding: 0.7rem 0.9rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; color: var(--text); }
-        .tier-table th[scope="col"] { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); }
-        .tier-table td.mark { text-align: center; width: 7rem; font-weight: 700; }
-        a.bs-btn { text-decoration: none; }
-    </style>
-</head>
-<body>
-    <a class="skip-link" href="#main-content">Skip to content</a>
-    ${renderNav("data")}
-    <main id="main-content">
-        <section class="hero">
-            <div class="container">
-                <h1>The Seattle Permit Dataset</h1>
-                <p>${recordCount} City of Seattle building permits, applied for ${escapeHtml(coverage)}, exported as one clean CSV. Release ${escapeHtml(release.version)}, built ${escapeHtml(exportDate)}.</p>
-            </div>
-        </section>
-        <section class="content">
-            <div class="container">
-                <div class="stat-grid">
-                    <div class="stat-card"><div class="num">${recordCount}</div><div class="label">Permits</div></div>
-                    <div class="stat-card"><div class="num">${escapeHtml(valueLabel)}</div><div class="label">Counted permit value</div></div>
-                    <div class="stat-card"><div class="num">${contractorCount}</div><div class="label">Contractors (Pro CSV)</div></div>
-                    <div class="stat-card"><div class="num">${datasetColumnCount}</div><div class="label">Columns per record</div></div>
-                </div>
-                <p class="release-note">Figures describe the file you download (release ${escapeHtml(release.version)}, exported ${escapeHtml(exportDate)}), not the live site, which keeps updating daily. Value is SDCI's declared value with a demolition valuation repeated at one address counted once (${escapeHtml(compactMetricMoney(release.declaredValue))} before that rule); see the <a href="/methodology#value">methodology</a>.</p>
-
-                <h2>What's in it</h2>
-                <p>Building permits filed with the Seattle Department of Construction and Inspections (SDCI) for addresses in the City of Seattle, with applications dated ${escapeHtml(coverage)}. Each record is cleaned, deduplicated by permit number, and enriched with fields the open-data feed doesn't carry: <strong>SDCI property and development-site references, review levels, full detail-page descriptions, contractor license numbers, review-cycle counts, and housing-unit changes</strong>. One UTF-8 CSV that opens in Excel, Google Sheets, pandas, or R, plus a full data dictionary.</p>
-                <p>It does not cover King County outside the city, and the site references are SDCI identifiers, not King County parcel numbers.</p>
-
-                <h2>Try before you buy</h2>
-                <p>A <strong>free ${release.sampleRows}-row sample</strong> with the same ${datasetColumnCount} columns and real enriched data is on the <a href="${GUMROAD_PRODUCT_URL}?${GUMROAD_UTM}&utm_content=sample" rel="noopener">Gumroad product page</a>. If it doesn't have what you need, don't buy the full version. If you do buy and it isn't useful, there's a 14-day no-questions refund.</p>
-
-                <h2>Foundation or Pro</h2>
-                <p>Both tiers include the same permit file. Pro adds the contractor table and a script to pull newer records yourself between releases.</p>
-                <div class="table-scroll" role="region" aria-label="Tier comparison" tabindex="0">
-                <table class="tier-table">
-                    <thead><tr><th scope="col">Included</th><th scope="col">Foundation $49</th><th scope="col">Pro $89</th></tr></thead>
-                    <tbody>${tierRows.map(([label, foundation, pro]) => `<tr><th scope="row" style="font-weight:500;">${escapeHtml(label)}</th><td class="mark">${foundation}</td><td class="mark">${pro}</td></tr>`).join("")}</tbody>
-                </table>
-                </div>
-
-                <div class="tier-grid">
-                    <div class="tier-card">
-                        <h3>Foundation</h3>
-                        <div class="price">$49</div>
-                        <ul>
-                            <li>Permit CSV: ${recordCount} records, ${datasetColumnCount} columns</li>
-                            <li>Data dictionary</li>
-                            <li>Later releases via Gumroad</li>
-                        </ul>
-                        <p style="margin-top:1.5rem;"><a class="bs-btn bs-btn--secondary bs-btn--lg" href="${buyUrl}&utm_content=foundation" rel="noopener">Get Foundation</a></p>
-                    </div>
-                    <div class="tier-card featured">
-                        <h3>Pro</h3>
-                        <div class="price">$89</div>
-                        <ul>
-                            <li>Everything in Foundation</li>
-                            <li>Contractor CSV: ${contractorCount} contractors</li>
-                            <li>Python refresh script (stdlib-only)</li>
-                        </ul>
-                        <p style="margin-top:1.5rem;"><a class="bs-btn bs-btn--primary bs-btn--lg" href="${buyUrl}&utm_content=pro" rel="noopener">Get Pro</a></p>
-                    </div>
-                </div>
-                <p class="release-note">Choose the tier on the Gumroad checkout page. New releases are pushed to every buyer's Gumroad library as file updates; the <a href="/methodology">methodology</a> explains how records are built.</p>
-
-                <h2>Who it's for</h2>
-                <ul>
-                    <li><strong>Material suppliers</strong> — find active job sites by neighborhood before your competitors do</li>
-                    <li><strong>General contractors</strong> — see who's winning bids and which subs are active</li>
-                    <li><strong>Developers</strong> — size the construction pipeline in any Seattle neighborhood</li>
-                    <li><strong>Underwriters, journalists, researchers</strong> — license data, project values, and processing times with a paper trail to the source</li>
-                </ul>
-
-                <h2>Why pay for public data?</h2>
-                <p>The raw records are public — the work isn't. The city publishes permits piecemeal, without contractor licenses, review levels, or detailed descriptions in the open-data feed. Our pipeline scrapes, cleans, deduplicates, and enriches every record so you don't spend a weekend doing it yourself.</p>
-
-                <div style="display:flex;gap:1rem;margin-top:2.5rem;flex-wrap:wrap;">
-                    <a href="${buyUrl}" class="bs-btn bs-btn--primary bs-btn--lg" rel="noopener">Get the Dataset</a>
-                    <a href="/permits" class="bs-btn bs-btn--secondary bs-btn--lg">Browse the Data Live</a>
-                </div>
-                <p class="release-note" style="margin-top:1.5rem;">Questions about the data or a purchase: <a href="mailto:${SITE_CONTACT_EMAIL}">${SITE_CONTACT_EMAIL}</a>. Purchases are handled by Gumroad; see our <a href="/privacy">privacy notice</a>.</p>
-            </div>
-        </section>
-    </main>
-    ${renderFooter()}
-</body>
-</html>`;
-
-  return new Response(html, {
-    headers: { "Content-Type": "text/html", "Cache-Control": "public, max-age=3600" },
-  });
+  }).replace(/</g, "\\u003c");
+  const body = `
+    ${entBreadcrumb([{ label: "Home", href: "/" }, { label: "Data" }])}
+    <div class="ent-hero">
+      <div class="ent-kicker">Data</div>
+      <h1>Seattle permit data: sources, coverage and access</h1>
+      <p style="color:var(--text-muted);max-width:68ch;margin:0;">Everything here is free to search and built from public records. This page says what is included, what is not, and where to get the source data in bulk.</p>
+    </div>
+    <section class="bs-card">
+      <h2>What it covers</h2>
+      <p>City of Seattle building permits applied for since ${escapeHtml(since)}: construction, demolition, blanket, grading and phased permits. It is not the city's full archive, and it does not cover King County outside Seattle.</p>
+    </section>
+    <section class="bs-card">
+      <h2>Where it comes from</h2>
+      <ul style="margin:0;padding-left:1.25rem;">
+        <li><strong>Permits:</strong> Seattle Department of Construction and Inspections, through Seattle Open Data, read daily.</li>
+        <li><strong>Development sites:</strong> City of Seattle GIS.</li>
+        <li><strong>Contractor licenses, insurance and bonds:</strong> Washington State Labor &amp; Industries. A license status is shown only when it was checked in the last few days, with the date.</li>
+      </ul>
+      <p>The <a class="ent-link" href="/methodology">methodology</a> explains matching, value counting and known limits.</p>
+    </section>
+    <section class="bs-card">
+      <h2>How to use it</h2>
+      <ul style="margin:0;padding-left:1.25rem;">
+        <li><a class="ent-link" href="/permits">Search permits</a> by address, number, contractor, neighborhood, type or status.</li>
+        <li>Read the <a class="ent-link" href="/api-docs">public JSON API</a>. It needs no account and returns up to 25 summary rows per page for the first 10 pages.</li>
+        <li>For every permit in bulk, use the city's own <a class="ent-link" href="${CITY_FEED_PAGE}" rel="external">Building Permits dataset</a>, which exports to CSV.</li>
+      </ul>
+    </section>
+    <section class="bs-card">
+      <h2>Corrections</h2>
+      <p style="margin:0;">Found something wrong? Email <a class="ent-link" href="mailto:${SITE_CONTACT_EMAIL}">${SITE_CONTACT_EMAIL}</a>. The official record is always the one SDCI holds.</p>
+    </section>`;
+  return new Response(
+    renderEntityDoc({ title, description, canonical, jsonLd, noindex: false, body, activeNav: "data" }),
+    { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=3600" } },
+  );
 }
 
 function render404(options) {
@@ -12126,6 +12013,7 @@ function render404(options) {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta charset="utf-8">
   ${themeBootScript()}
   <link rel="preload" href="/brand/fonts/IBMPlexSans-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/brand/fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
@@ -12133,7 +12021,6 @@ function render404(options) {
   <link rel="stylesheet" href="/brand/bundle.css">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${escapeHtml(heading)} | Building Seattle</title>
     <meta name="description" content="${escapeHtml(message)}">

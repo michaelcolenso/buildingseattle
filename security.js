@@ -6,8 +6,9 @@
 import { errorMessage, logError, logWarn } from "./log.js";
 
 // --- Public API / MCP access tiers -----------------------------------------
-// Anonymous callers get a sample: small pages, shallow paging, slim rows.
-// A key (env.API_KEYS or the api_keys table) unlocks full rows and depth.
+// Public callers get small pages, shallow paging and slim rows, which keeps D1
+// load bounded. A key (env.API_KEYS or the api_keys table) lifts that for our
+// own scripts; none are issued and the site does not offer them.
 export const ANON_API_MAX_PER_PAGE = 25;
 export const ANON_API_MAX_PAGE = 10;
 export const KEY_API_MAX_PER_PAGE = 100;
@@ -18,7 +19,7 @@ export const API_KEY_HEADER = "X-API-Key";
 
 // Columns an anonymous /api/permits or MCP caller sees. Enriched fields (long
 // descriptions, review metrics, development-site context, contractor contact
-// details) are the paid dataset and need a key.
+// details) are left out.
 export const ANON_PERMIT_FIELDS = [
   "id",
   "permit_number",
@@ -370,8 +371,8 @@ export function apiLimits(access) {
     : { maxPerPage: ANON_API_MAX_PER_PAGE, maxPage: ANON_API_MAX_PAGE };
 }
 
-// Contractor contact details from the curated contractors table are part of
-// the paid dataset: /api/contractors and MCP list_contractors drop them for
+// Contractor contact details from the curated contractors table are not bulk
+// published: /api/contractors and MCP list_contractors drop them for
 // anonymous callers (review N11).
 export const CONTRACTOR_CONTACT_FIELDS = ["phone", "email"];
 

@@ -260,16 +260,15 @@ export function expectedSchemaType(pathname) {
 
 // Maximum <title> length per route. Google truncates around 60 characters, so
 // dynamic templates must spend their budget on the address/record rather than
-// pushing the brand suffix out of the SERP snippet. Permit pages intentionally
-// allow a longer title so the brand suffix and the permit number always
-// survive; this equals PERMIT_TITLE_MAX in worker.js (tests/seo_health.test.js).
+// pushing the brand suffix out of the SERP snippet. Permit pages drop the brand
+// and keep the permit number; this equals PERMIT_TITLE_MAX in worker.js (tests/seo_health.test.js).
 export function titleBudget(pathname) {
   if (pathname === "/") return 62;
   if (pathname.startsWith("/address/")) return 62;
   if (pathname.startsWith("/neighborhood/")) return 70;
   if (pathname.startsWith("/project/")) return 70;
   if (pathname.startsWith("/contractor/")) return 70;
-  if (pathname.startsWith("/permits/")) return 100;
+  if (pathname.startsWith("/permits/")) return 70;
   return 70;
 }
 

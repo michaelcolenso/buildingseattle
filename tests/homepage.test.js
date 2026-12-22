@@ -19,10 +19,15 @@ function createEnv() {
                 contractors: 2,
                 active_contractors: 2,
                 total_value: 12500000,
+                demolition_value: 4500000,
                 latest_record_date: "2026-08-23",
               };
             }
-            if (sql.includes("homepage:last-ingest")) return { end_time: "2026-08-24 08:15:00" };
+            if (sql.includes("homepage:last-ingest")) {
+              assert.match(sql, /run_type = 'scheduled'\s+ORDER BY end_time/, "only the city-feed run sets the freshness label");
+              return { end_time: "2026-08-24 08:15:00", feed_status: "degraded" };
+            }
+            if (sql.includes("contractor-coverage")) return { permits: 1000, named: 562 };
             if (sql.includes("api:mean-permit-value")) return { avg_value: 1041666.67 };
             throw new Error(`Unhandled first query: ${sql}`);
           },
@@ -59,12 +64,14 @@ test("homepage is task-first and uses mechanically correct data labels", async (
   assert.match(html, /name="q" type="search"/);
   assert.match(html, />7<\/span><span class="bs-metric__label">active permits/);
   assert.match(html, />2<\/span><span class="bs-metric__label">contractors linked to permits/);
-  // The figure is the counted total (repeat demolition values once), so it
-  // is not labelled "declared" (audit E11).
-  assert.match(html, /\$12\.5M<\/span><span class="bs-metric__label">counted permit value/);
+  // Demolition permits carry the replacement project's value, so the headline
+  // leaves them out and says so.
+  assert.match(html, /\$8M<\/span><span class="bs-metric__label">permit value, excluding demolition/);
+  assert.match(html, /Demolition permits carry \$4\.5M more/);
+  assert.match(html, /56% of all permits name a contractor/);
   assert.match(html, /href="\/methodology#value"/);
   assert.match(html, /Scheduled daily ingest/);
-  assert.match(html, /Last successful ingest/);
+  assert.match(html, /Last city-feed update/);
   assert.match(html, /Latest permit event/);
   assert.match(html, /What changed/);
   assert.match(html, /<span class="bs-status" data-status="pending">Pending<\/span><svg [^>]*>.*?<\/svg><span class="bs-status" data-status="active">Active<\/span>/);
@@ -75,7 +82,7 @@ test("homepage is task-first and uses mechanically correct data labels", async (
   assert.match(html, /Built from Seattle public records/);
   assert.match(html, /What does “permit value” mean\?/);
   assert.match(html, /Get the changes that matter/);
-  assert.match(html, /<head>\s*<script>\(function\(\)\{var d=document\.documentElement,k="bs-theme"/);
+  assert.match(html, /<head>\s*<meta charset="utf-8">\s*<script>\(function\(\)\{var d=document\.documentElement,k="bs-theme"/);
   assert.match(html, /class="theme-toggle"/);
   assert.doesNotMatch(html, /prefers-color-scheme:dark\)\{:root/);
 
@@ -195,7 +202,7 @@ test("root markdown representation carries the same data semantics", async () =>
   assert.match(response.headers.get("Content-Type") || "", /text\/markdown/);
   assert.match(markdown, /7 active permits/);
   assert.match(markdown, /2 contractors linked to permits/);
-  assert.match(markdown, /\$12\.5M counted permit value/);
+  assert.match(markdown, /\$8M declared permit value, excluding demolition permits \(\$4\.5M/);
   assert.match(markdown, /PENDING → ACTIVE/);
   assert.match(markdown, /Permit values are declared values, not verified total project costs/);
 });
@@ -226,7 +233,7 @@ test("homepage formats date-only freshness as the same calendar day (audit E13)"
   assert.match(html, /Latest permit event <strong>Aug 23, 2026<\/strong>/);
   assert.doesNotMatch(html, /Aug 22, 2026/);
   // Ingest timestamps carry the year and the time zone.
-  assert.match(html, /Last successful ingest <strong>Aug 24, 2026, 1:15 AM PDT<\/strong>/);
+  assert.match(html, /Last city-feed update <strong>Aug 24, 2026, 1:15 AM PDT<\/strong> \(newest permits first\)/);
 });
 
 test("homepage rankings link indexable entity pages, not noindexed searches (audit E4/G1)", async () => {

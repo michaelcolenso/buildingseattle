@@ -53,7 +53,8 @@ function seededDatabase() {
     INSERT INTO address_neighborhoods (address_id, neighborhood_id) VALUES (1, 1), (2, 1), (4, 1), (3, 2);
     INSERT INTO contractors (id, name, slug) VALUES
       (10, 'ACME CONSTRUCTION INC', 'acme-construction'),  -- curated, has permits: indexed
-      (11, 'DORMANT CO', 'dormant-co');                    -- curated, no permits: noindex
+      (11, 'DORMANT CO', 'dormant-co'),                    -- curated, no permits: noindex
+      (12, 'ONE JOB LLC', 'one-job-llc');                  -- curated, one permit: noindex
     INSERT INTO permits (id, permit_number, address, address_id, neighborhood, status, type, value, issued_date, contractor_id) VALUES
       (101, '7000101-CN', '100 MAIN ST', 1, 'Ballard', 'active', 'residential', 100000, '2025-01-01', NULL),
       (102, '7000102-CN', '100 MAIN ST', 1, 'Ballard', 'active', 'residential', 100000, '2025-02-01', NULL),
@@ -65,8 +66,8 @@ function seededDatabase() {
       (401, '7000401-CN', '400 OAK ST', 4, 'Ballard', 'active', 'residential', 900000, '2024-05-01', NULL),
       (402, '7000402-CN', '400 OAK ST', 4, 'Ballard', 'active', 'residential', 900000, '2025-05-01', NULL),
       (403, '7000403-CN', '400 OAK ST', 4, 'Ballard', 'active', 'residential', 900000, '2026-05-01', 10),
-      (404, '7000404-CN', '400 OAK ST', 4, 'Ballard', 'active', 'residential', 300000, '2026-06-01', NULL),
-      (405, '7000405-CN', '400 OAK ST', 4, 'Ballard', 'active', 'residential', 300000, '2026-07-01', NULL);
+      (404, '7000404-CN', '400 OAK ST', 4, 'Ballard', 'active', 'residential', 300000, '2026-06-01', 10),
+      (405, '7000405-CN', '400 OAK ST', 4, 'Ballard', 'active', 'residential', 300000, '2026-07-01', 12);
     INSERT INTO projects (id, slug, address_id, name, confidence_score) VALUES
       (1, 'new-construction-at-100-main-st', 1, 'New construction at 100 MAIN ST', 80),  -- whole address: 301
       (2, 'addition-at-200-pine-st', 2, 'Addition at 200 PINE ST', 50),                 -- one permit: 301
@@ -151,6 +152,7 @@ const NOT_PUBLISHED = [
   "/contractor/jane-q-owner",
   "/contractor/acme-construction-inc",
   "/contractor/dormant-co",
+  "/contractor/one-job-llc",
 ];
 const PUBLISHED = [
   "/address/100-main-st-seattle-wa",
@@ -187,6 +189,7 @@ test("thin and junk entity pages stay reachable but are noindex,follow", async (
     "/project/new-construction-at-400-oak-st-2",
     "/contractor/jane-q-owner",
     "/contractor/dormant-co",
+    "/contractor/one-job-llc",
   ]) {
     const page = await get(env, path);
     assert.equal(page.status, 200, path);
@@ -211,6 +214,19 @@ test("an org page that duplicates a curated contractor points its canonical at t
   const page = await get(createEnv(seededDatabase()), "/contractor/acme-construction-inc");
   assert.equal(page.status, 200);
   assert.equal(page.canonical, `${BASE}/contractor/acme-construction`);
+});
+
+test("an org with enough permits is published itself when its curated twin is too thin", async () => {
+  const db = seededDatabase();
+  // Curated acme-construction drops to one permit; the org page keeps two.
+  db.exec(`UPDATE permits SET contractor_id = NULL WHERE id = 404;
+           INSERT INTO permit_participants (permit_id, people_org_id, role) VALUES (403, 3, 'contractor');`);
+  const env = createEnv(db);
+  const urls = await sitemapUrls(env);
+  assert.ok(!urls.includes("/contractor/acme-construction"));
+  assert.ok(urls.includes("/contractor/acme-construction-inc"));
+  const page = await get(env, "/contractor/acme-construction-inc");
+  assert.ok(isIndexedSelf(page, "/contractor/acme-construction-inc"));
 });
 
 test("projects that share a generated name get distinct titles", async () => {
