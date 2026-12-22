@@ -216,6 +216,19 @@ test("an org page that duplicates a curated contractor points its canonical at t
   assert.equal(page.canonical, `${BASE}/contractor/acme-construction`);
 });
 
+test("an org with enough permits is published itself when its curated twin is too thin", async () => {
+  const db = seededDatabase();
+  // Curated acme-construction drops to one permit; the org page keeps two.
+  db.exec(`UPDATE permits SET contractor_id = NULL WHERE id = 404;
+           INSERT INTO permit_participants (permit_id, people_org_id, role) VALUES (403, 3, 'contractor');`);
+  const env = createEnv(db);
+  const urls = await sitemapUrls(env);
+  assert.ok(!urls.includes("/contractor/acme-construction"));
+  assert.ok(urls.includes("/contractor/acme-construction-inc"));
+  const page = await get(env, "/contractor/acme-construction-inc");
+  assert.ok(isIndexedSelf(page, "/contractor/acme-construction-inc"));
+});
+
 test("projects that share a generated name get distinct titles", async () => {
   const db = seededDatabase();
   // Make the twin indexable too (3 of 6 permits) so both titles are in play.

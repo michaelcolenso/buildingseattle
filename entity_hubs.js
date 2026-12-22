@@ -83,9 +83,11 @@ export const ADDRESS_MIN_INDEXABLE_PERMITS = 2;
 // pages stay reachable but are noindex,follow and out of the sitemap and hub.
 export const CONTRACTOR_MIN_INDEXABLE_PERMITS = 2;
 
-// SQL twin for a curated contractors row aliased `c`.
-export const CONTRACTOR_INDEXABLE_SQL =
-  `(SELECT COUNT(*) FROM permits cp WHERE cp.contractor_id = c.id) >= ${CONTRACTOR_MIN_INDEXABLE_PERMITS}`;
+// SQL twin for a curated contractors row aliased `alias`.
+function contractorIndexableSql(alias) {
+  return `(SELECT COUNT(*) FROM permits cp WHERE cp.contractor_id = ${alias}.id) >= ${CONTRACTOR_MIN_INDEXABLE_PERMITS}`;
+}
+export const CONTRACTOR_INDEXABLE_SQL = contractorIndexableSql("c");
 
 // SQL twin for a people_orgs row aliased `o`: distinct real permits in any role.
 const ORG_INDEXABLE_SQL =
@@ -144,16 +146,16 @@ export function orgHasIndexableRoleSql(alias = "o") {
   return `EXISTS (SELECT 1 FROM permit_participants rp JOIN permits rpp ON rpp.id = rp.permit_id WHERE rp.people_org_id = ${alias}.id AND rp.role IN (${roles}))`;
 }
 
-// The curated contractors row (with permits) that publishes the same company
+// The curated contractors row (itself indexable) that publishes the same company
 // under another slug; the org page then points its canonical there.
 export function curatedDuplicateSlugSql(alias = "o") {
-  return `(SELECT dc.slug FROM contractors dc WHERE upper(trim(dc.name)) = ${alias}.normalized_name AND dc.slug != ${alias}.slug AND EXISTS (SELECT 1 FROM permits dcp WHERE dcp.contractor_id = dc.id) ORDER BY dc.id LIMIT 1)`;
+  return `(SELECT dc.slug FROM contractors dc WHERE upper(trim(dc.name)) = ${alias}.normalized_name AND dc.slug != ${alias}.slug AND ${contractorIndexableSql("dc")} ORDER BY dc.id LIMIT 1)`;
 }
 
 // The people_orgs rows the sitemap publishes as their own URL: a slug the
 // curated table does not own (the curated page would win the route), a
 // trade-role permit, at least CONTRACTOR_MIN_INDEXABLE_PERMITS permits, and no
-// curated contractor with permits under the same
+// indexable curated contractor under the same
 // name (curatedDuplicateSlugSql). Judged once per org: the twin check is a join
 // on the curated names, not a scan of contractors per row. Defines the CTE
 // `published_orgs (id, slug, updated_at)`.
@@ -163,7 +165,7 @@ export const PUBLISHED_ORGS_CTE = `published_orgs AS (
   LEFT JOIN (
     SELECT DISTINCT upper(trim(dc.name)) AS name_key
     FROM contractors dc
-    WHERE EXISTS (SELECT 1 FROM permits dcp WHERE dcp.contractor_id = dc.id)
+    WHERE ${contractorIndexableSql("dc")}
   ) twin ON twin.name_key = o.normalized_name
   WHERE twin.name_key IS NULL
     AND NOT EXISTS (SELECT 1 FROM contractors sc WHERE sc.slug = o.slug)

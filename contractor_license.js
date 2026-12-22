@@ -60,6 +60,14 @@ export function withCurrentCredentials(row, now = Date.now()) {
   };
 }
 
+// For the ON CONFLICT(slug) contractor upserts in worker.js: an ingest that
+// changes a license fact did not come from the daily check, so it clears the
+// stamp and the facts stay hidden until the next check confirms them.
+export const LICENSE_STAMP_ON_UPSERT_SQL = `license_checked_at = CASE WHEN ${[
+  "license_number", "license_status", "insurance_amount", "insurance_expires_date", "bonding_capacity",
+].map((column) => `COALESCE(excluded.${column}, contractors.${column}) IS NOT contractors.${column}`).join(" OR ")}
+            THEN NULL ELSE contractors.license_checked_at END`;
+
 // Overwrites (never COALESCEs) so a cleared value at L&I clears here too.
 // updated_at moves only when a fact changed: it feeds the sitemap lastmod.
 export const LICENSE_REFRESH_SQL = `UPDATE contractors SET

@@ -148,3 +148,25 @@ test("completion rate waits for enough closed permits", async () => {
   for (let i = 10; i < 15; i += 1) db.exec(`INSERT INTO permits (id, permit_number, address, status, contractor_id) VALUES (${i}, 'C-${i}', '1 MAIN ST', '${i === 10 ? "expired" : "completed"}', 1)`);
   assert.match(await page(env, "downtown-built"), />80%<\/div>\s*<div class="bs-metric__label">Closed Permits Completed/);
 });
+
+test("an ingest that changes a license fact clears the check; one that repeats it does not", async () => {
+  const { db, env } = createEnv();
+  await refreshContractorLicenses(env, lni([ACTIVE, OTHER], { insurance: [POLICY], bonds: [BOND] }).options);
+  const stamp = () => db.prepare("SELECT license_checked_at s FROM contractors WHERE id = 1").get().s;
+  const ingest = async (path, item) => {
+    const response = await worker.fetch(new Request(`https://buildingseattle.com${path}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Ingest-Token": "tok" }, body: JSON.stringify({ items: [item] }),
+    }), env, ctx);
+    assert.equal(response.status, 200);
+  };
+  const same = { name: "DOWNTOWN BUILT INC", slug: "downtown-built", license_number: "DOWNTB*818BD", license_status: "ACTIVE" };
+  await ingest("/ingest/contractor/batch", { ...same, phone: "(206) 555-0100" });
+  assert.ok(stamp(), "a phone update keeps the check");
+  await ingest("/ingest/contractor/batch", { ...same, license_number: "OTHERL999ZZ", license_status: "SUSPENDED" });
+  assert.equal(stamp(), null);
+  assert.doesNotMatch(await page(env, "downtown-built"), />SUSPENDED</);
+
+  db.exec("UPDATE contractors SET slug = 'downtown-built-inc', license_checked_at = CURRENT_TIMESTAMP WHERE id = 1");
+  await ingest("/ingest/permit/enrichment/batch", { permit_number: "P-1", contractor_name: "DOWNTOWN BUILT INC", contractor_license_status: "EXPIRED" });
+  assert.equal(stamp(), null, "the enrichment path clears it too");
+});

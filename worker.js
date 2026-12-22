@@ -54,7 +54,7 @@ import {
   developmentSiteJoin, developmentSiteColumns, withDevelopmentSiteFields,
   ingestDevelopmentSites, getDevelopmentSiteGeometry, renderDevelopmentSiteCard, DEVELOPMENT_SITE_SCHEMA, DEVELOPMENT_SITE_FIELDS, developmentSitesArePublic,
 } from "./development_sites.js";
-import { currentCredentials, LICENSE_REFRESH_CRON, LNI_VERIFY_URL, refreshContractorLicenses, withCurrentCredentials } from "./contractor_license.js";
+import { currentCredentials, LICENSE_REFRESH_CRON, LICENSE_STAMP_ON_UPSERT_SQL, LNI_VERIFY_URL, refreshContractorLicenses, withCurrentCredentials } from "./contractor_license.js";
 import { errorMessage as formatErrorMessage, logError, logInfo, logWarn } from "./log.js";
 import {
   ALERT_CONFIRMATION_TTL_DAYS, ALERT_EMAIL_DAILY_LIMIT, ALERT_IP_HOURLY_LIMIT, ALERT_RESEND_COOLDOWN_MINUTES,
@@ -10340,6 +10340,7 @@ async function ingestPermitEnrichmentBatch(request, env) {
           bonding_capacity = COALESCE(excluded.bonding_capacity, contractors.bonding_capacity),
           insurance_amount = COALESCE(excluded.insurance_amount, contractors.insurance_amount),
           insurance_expires_date = COALESCE(excluded.insurance_expires_date, contractors.insurance_expires_date),
+          ${LICENSE_STAMP_ON_UPSERT_SQL},
           updated_at = CURRENT_TIMESTAMP
       `,
       ).bind(
@@ -10569,6 +10570,7 @@ async function ingestContractorBatch(request, env) {
           bonding_capacity = COALESCE(excluded.bonding_capacity, contractors.bonding_capacity),
           insurance_amount = COALESCE(excluded.insurance_amount, contractors.insurance_amount),
           insurance_expires_date = COALESCE(excluded.insurance_expires_date, contractors.insurance_expires_date),
+          ${LICENSE_STAMP_ON_UPSERT_SQL},
           updated_at = CURRENT_TIMESTAMP
       `,
       ).bind(
