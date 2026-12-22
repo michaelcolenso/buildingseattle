@@ -117,7 +117,10 @@ async function fetchRows(dataset, licenses, fetchImpl, wait) {
 /** The in-force policy that runs longest, or null when there is none. */
 export function pickCurrentInsurance(rows, today) {
   return (rows || [])
-    .filter((row) => day(row.expirationdate) >= today && !(day(row.canceldate) && day(row.canceldate) <= today))
+    // A renewal can be filed before it starts; ISO days compare as text and a
+    // missing start date ("") passes.
+    .filter((row) => day(row.effectivedate) <= today && day(row.expirationdate) >= today)
+    .filter((row) => !day(row.canceldate) || day(row.canceldate) > today)
     .sort((a, b) => day(b.expirationdate).localeCompare(day(a.expirationdate)))[0] || null;
 }
 

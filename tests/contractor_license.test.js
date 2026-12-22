@@ -131,6 +131,10 @@ test("insurance must be in force and uncancelled; the open bond wins", () => {
   ];
   assert.equal(pickCurrentInsurance(rows, "2026-12-22").insuranceamt, "3");
   assert.equal(pickCurrentInsurance(rows.slice(0, 2), "2026-12-22"), null);
+  const renewal = { effectivedate: "2027-01-01T00:00:00.000", expirationdate: "2028-01-01", insuranceamt: "4" };
+  assert.equal(pickCurrentInsurance([...rows, renewal], "2026-12-22").insuranceamt, "3", "a renewal that has not started is not coverage");
+  assert.equal(pickCurrentInsurance([renewal], "2026-12-22"), null);
+  assert.equal(pickCurrentInsurance([renewal], "2027-01-01").insuranceamt, "4");
   assert.equal(bondLabel([{ bondamt: "50000", bondexpirationdate: "01/01/2020" }, BOND]), "$30,000");
   assert.equal(bondLabel([]), null);
 });
