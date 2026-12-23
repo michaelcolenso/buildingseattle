@@ -38,7 +38,7 @@ if (/\.(m?js)$/.test(rel)) {
   else if (existsSync(join(root, "tests", `${stem}.test.js`))) tests.add(`tests/${stem}.test.js`);
   if (rel === "worker.js") tests.add("tests/worker_exports.test.js");
 }
-if (rel === "schema.sql" || /^migrations\/\d{4}_.*\.sql$/.test(rel)) tests.add("tests/schema_migrations.test.js");
+if (rel === "schema.sql" || /^migrations\/\d{4}_.*\.sql$/.test(rel) || rel === "CLAUDE.md" || rel === "docs/deploy-runbook.md") tests.add("tests/schema_migrations.test.js");
 if (rel === "data/sdci_mappings.json") tests.add("tests/sdci_mappings.test.js");
 if (rel === "wrangler.toml") tests.add("tests/wrangler_config.test.js");
 

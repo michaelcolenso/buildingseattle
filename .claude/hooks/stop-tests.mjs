@@ -24,7 +24,8 @@ const stamp = createHash("sha256").update(git(["diff", "HEAD"]) + changed.join("
 const stampFile = join(tmpdir(), `buildingseattle-stop-${createHash("sha256").update(root).digest("hex").slice(0, 8)}`);
 if (existsSync(stampFile) && readFileSync(stampFile, "utf8") === stamp) process.exit(0);
 
-const js = changed.some((f) => /\.(m?js|sql|json|toml)$/.test(f));
+// CLAUDE.md and the deploy runbook are asserted by tests/schema_migrations.test.js.
+const js = changed.some((f) => /\.(m?js|sql|json|toml)$/.test(f) || f === "CLAUDE.md" || f === "docs/deploy-runbook.md");
 const py = changed.some((f) => /\.py$/.test(f));
 const failures = [];
 
