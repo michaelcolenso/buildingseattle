@@ -487,3 +487,28 @@ CREATE TABLE IF NOT EXISTS watchlist_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_watchlists_last_checked
   ON watchlists(status, last_checked_at, id);
+
+-- Newly licensed businesses (migrations/0008_business_licenses.sql).
+CREATE TABLE IF NOT EXISTS business_licenses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_number TEXT NOT NULL UNIQUE,
+    location_number INTEGER NOT NULL,
+    legal_name TEXT NOT NULL,
+    trade_name TEXT,
+    ownership_type TEXT,
+    naics_code TEXT,
+    naics_description TEXT,
+    category TEXT NOT NULL,
+    start_date TEXT,
+    street_address TEXT,
+    zip TEXT,
+    phone TEXT,
+    neighborhood TEXT,
+    first_seen_on TEXT,
+    closed_on TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_business_licenses_location
+  ON business_licenses(location_number DESC);
+
+ALTER TABLE watchlists ADD COLUMN last_notified_business_id INTEGER;
