@@ -33,8 +33,10 @@ binding = "CF_VERSION_METADATA"
 # 09:30 UTC: page_views retention on its own quiet hour (PAGE_VIEW_RETENTION_CRON
 # in page_views.js; scheduled() dispatches on event.cron).
 # 15:20 UTC: WA L&I license check (LICENSE_REFRESH_CRON in contractor_license.js).
+# 19:10 UTC: new business licenses, after the city reloads its table at about
+# 17:40 UTC, and the Monday email (BUSINESS_IMPORT_CRON in new_businesses.js).
 [triggers]
-crons = ["0 13 * * *", "30 9 * * *", "20 15 * * *"]
+crons = ["0 13 * * *", "30 9 * * *", "20 15 * * *", "10 19 * * *"]
 
 # Persist Workers Logs so the next GitHub auto-deploy does not wipe
 # script-settings observability (enabled live 2026-09-05 via API).

@@ -208,6 +208,7 @@ export const FOOTER_LINKS = Object.freeze([
   { href: "/projects", label: "Projects" },
   { href: "/addresses", label: "Addresses" },
   { href: "/insights", label: "Insights" },
+  { href: "/new-businesses", label: "New businesses" },
   { href: "/alerts", label: "Alerts" },
   { href: "/data", label: "Data" },
   { href: "/methodology", label: "Methodology" },

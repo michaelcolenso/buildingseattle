@@ -229,7 +229,7 @@ test("the daily cron runs page_views retention alongside the ingest", async () =
 test("wrangler.toml has the ingest cron and the separate retention cron (S7)", () => {
   const toml = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
   const crons = JSON.parse(toml.match(/^crons\s*=\s*(\[[^\]]*\])/m)[1]);
-  assert.deepEqual(crons, ["0 13 * * *", PAGE_VIEW_RETENTION_CRON, "20 15 * * *"]);
+  assert.deepEqual(crons, ["0 13 * * *", PAGE_VIEW_RETENTION_CRON, "20 15 * * *", "10 19 * * *"]);
   const [minute, hour] = PAGE_VIEW_RETENTION_CRON.split(" ").map(Number);
   assert.ok(Math.abs(hour * 60 + minute - 13 * 60) >= 120, "retention runs well away from the 13:00 UTC ingest");
 });

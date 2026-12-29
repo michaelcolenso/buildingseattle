@@ -47,8 +47,13 @@ import {
   buildWatchlistDigestEmail,
   isValidWatchlistEntityType,
   renderWatchlistCard,
+  watchlistCopy,
   watchlistEntityUrl,
 } from "./watchlists.js";
+import {
+  BUSINESS_FEED_PAGE, BUSINESS_IMPORT_CRON, businessFilterFromValue, businessFilterLabel, businessFilterValue,
+  getBusinessPage, hasBusinessRows, importNewBusinesses, parseBusinessFilter, renderBusinessPageBody, sendBusinessDigests,
+} from "./new_businesses.js";
 import { getBasisResetRadar, ingestBasisResetEvent, renderBasisResetRadarBody } from "./basis_reset_routes.js";
 import {
   developmentSiteJoin, developmentSiteColumns, withDevelopmentSiteFields,
@@ -500,6 +505,11 @@ export default {
         return secure(await renderMethodologyPage(env));
       }
 
+      if (path === "/new-businesses") {
+        ctx.waitUntil(logPageView(request, env, "/new-businesses"));
+        return secure(await renderNewBusinessesPage(env, request));
+      }
+
       if (path === "/data" || path === "/data/") {
         ctx.waitUntil(logPageView(request, env, "/data"));
         return secure(renderDataPage());
@@ -734,6 +744,10 @@ export default {
       ctx.waitUntil(runLicenseRefresh(env));
       return;
     }
+    if (event?.cron === BUSINESS_IMPORT_CRON) {
+      ctx.waitUntil(runBusinessImport(env));
+      return;
+    }
     ctx.waitUntil(runScheduledIngest(env));
   },
 };
@@ -742,7 +756,7 @@ export default {
 // digits plus an uppercase suffix.
 const CASE_FOLDED_PREFIXES = ["/address/", "/project/", "/neighborhood/", "/contractor/"];
 const CASE_FOLDED_PATHS = new Set([
-  "/permits", "/data", "/about", "/methodology", "/contractors", "/neighborhoods", "/projects", "/addresses",
+  "/permits", "/new-businesses", "/data", "/about", "/methodology", "/contractors", "/neighborhoods", "/projects", "/addresses",
   "/insights", "/insights/plan-review", "/insights/pipeline", "/insights/housing", "/insights/adu-dadu",
   "/insights/multifamily-pipeline", "/insights/commercial-projects", "/insights/tenant-improvements",
   "/insights/map", "/insights/contractors", "/insights/network", "/insights/basis-reset", "/api-docs",
@@ -1443,7 +1457,9 @@ export async function getCanonicalStats(env) {
       `/* homepage:last-ingest */
        SELECT end_time,
          (SELECT status FROM ingest_logs WHERE run_type = 'scheduled' ORDER BY start_time DESC, id DESC LIMIT 1) AS feed_status,
-         (SELECT MAX(end_time) FROM ingest_logs WHERE run_type = 'contractor_license' AND status = 'success') AS license_check
+         (SELECT MAX(end_time) FROM ingest_logs WHERE run_type = 'contractor_license' AND status = 'success') AS license_check,
+         (SELECT COALESCE(MAX(CASE WHEN status = 'success' THEN end_time END), CASE WHEN COUNT(*) > 0 THEN 'never' END)
+            FROM ingest_logs WHERE run_type = 'business_licenses') AS business_import
        FROM ingest_logs
        WHERE status IN ('success', 'degraded') AND run_type = 'scheduled'
        ORDER BY end_time DESC LIMIT 1`,
@@ -1464,6 +1480,7 @@ export async function getCanonicalStats(env) {
     last_ingest_at: ingest?.end_time || null,
     last_feed_status: ingest?.feed_status || null,
     last_license_check_at: ingest?.license_check || null,
+    last_business_import_at: ingest?.business_import || null,
   };
 }
 
@@ -2445,6 +2462,10 @@ async function resolveWatchlistEntity(env, entityType, entityValue) {
     if (org?.name) return displayName(org.name) || smartTitleCase(org.name);
     return null;
   }
+  if (entityType === "new_businesses") {
+    const filter = businessFilterFromValue(entityValue);
+    return filter ? businessFilterLabel(filter) : null;
+  }
   if (entityType === "neighborhood") {
     const nb = await env.DB.prepare("SELECT name FROM neighborhoods WHERE slug = ?").bind(entityValue).first();
     return nb?.name ? String(nb.name).trim() : null;
@@ -2496,6 +2517,7 @@ async function handleWatchlistSubscription(request, env, ctx = null) {
   if (!entityLabel) {
     return formJsonResponse({ error: "Watched entity not found" }, 404);
   }
+  const copy = watchlistCopy(entityType, entityLabel);
 
   const suppressed = await env.DB.prepare("SELECT 1 AS suppressed FROM alert_email_suppressions WHERE email = ?")
     .bind(email)
@@ -2565,7 +2587,7 @@ async function handleWatchlistSubscription(request, env, ctx = null) {
       created_at,
       updated_at
     )
-    VALUES (?, '', 'new_permits', ?, ?, ?, 'daily', 'entity_page', 'pending', ?, ?, datetime('now'), datetime('now'), datetime('now'))
+    VALUES (?, '', ?, ?, ?, ?, ?, 'entity_page', 'pending', ?, ?, datetime('now'), datetime('now'), datetime('now'))
     ON CONFLICT(email, entity_type, entity_value) DO UPDATE SET
       entity_label = excluded.entity_label,
       status = 'pending',
@@ -2577,7 +2599,7 @@ async function handleWatchlistSubscription(request, env, ctx = null) {
       updated_at = datetime('now')
     WHERE watchlists.status != 'active'
   `)
-    .bind(email, entityType, entityValue, entityLabel, confirmationTokenHash, unsubscribeToken)
+    .bind(email, copy.interest, entityType, entityValue, entityLabel, copy.cadence, confirmationTokenHash, unsubscribeToken)
     .run();
 
   const confirmationUrl = `${BASE_URL}/watchlists/confirm?token=${encodeURIComponent(confirmationToken)}`;
@@ -2586,24 +2608,24 @@ async function handleWatchlistSubscription(request, env, ctx = null) {
     await env.EMAIL.send({
       from: ALERT_EMAIL_FROM,
       to: email,
-      subject: `Confirm watchlist alerts for ${entityLabel}`,
+      subject: copy.confirmSubject,
       text: [
         "Confirm your Building Seattle watchlist.",
         "",
-        `Target: ${entityLabel} (${entityType})`,
+        `Target: ${copy.target}`,
         "",
         `Confirm: ${confirmationUrl}`,
         `This link expires in ${ALERT_CONFIRMATION_TTL_DAYS} days.`,
         "",
-        "You will receive a daily digest only when new permits are filed for this target.",
+        copy.schedule,
         "",
         `Didn't ask for this? Ignore this email, or stop all Building Seattle email to this address: ${blockUrl}`,
       ].join("\n"),
       html: `
         <h1>Confirm your watchlist alert</h1>
-        <p><strong>${escapeHtml(entityLabel)}</strong> (${escapeHtml(entityType)})</p>
+        <p><strong>${escapeHtml(copy.target)}</strong></p>
         <p><a href="${escapeHtml(confirmationUrl)}">Confirm watchlist alerts</a> (expires in ${ALERT_CONFIRMATION_TTL_DAYS} days)</p>
-        <p>You will receive a daily email only when new permits are filed for this target.</p>
+        <p>${escapeHtml(copy.schedule)}</p>
         <p style="color:#666;font-size:0.9em;">Didn't ask for this? Ignore this email, or <a href="${escapeHtml(blockUrl)}">stop all Building Seattle email to this address</a>.</p>
       `,
     });
@@ -2657,7 +2679,7 @@ async function handleWatchlistConfirmation(request, env) {
   if (request.method !== "POST") {
     return renderAlertResult(
       "Confirm your watchlist alert",
-      `Press the button to start daily new-permit alerts for ${label}.`,
+      watchlistCopy(watchlist.entity_type, label).start,
       200,
       renderAlertActionForm("/watchlists/confirm", token, [{ label: "Confirm watchlist alerts" }]),
     );
@@ -2682,10 +2704,22 @@ async function handleWatchlistConfirmation(request, env) {
     return renderAlertResult("Confirmation link expired", "This link has already been used.", 404);
   }
 
+  if (watchlist.entity_type === "new_businesses") {
+    // The first email covers the last 7 days, never the accounts that were
+    // already listed when tracking began.
+    await env.DB.prepare(`
+      UPDATE watchlists
+      SET last_notified_business_id = COALESCE((
+        SELECT MAX(id) FROM business_licenses WHERE first_seen_on IS NULL OR first_seen_on < date('now', '-7 days')
+      ), 0)
+      WHERE id = ?
+    `).bind(watchlist.id).run();
+  }
+
   const targetUrl = watchlistEntityUrl(BASE_URL, watchlist.entity_type, watchlist.entity_value);
   return renderAlertResult(
     "Watchlist confirmed",
-    `You will receive a daily digest when new Seattle permits are filed for ${label}.`,
+    watchlistCopy(watchlist.entity_type, label).confirmed,
     200,
     `<p style="margin-bottom:1.5rem;"><a href="${escapeHtml(targetUrl)}" style="color:var(--accent);font-weight:650;text-decoration:none;">Return to ${escapeHtml(label)} &rarr;</a></p>`,
   );
@@ -2715,7 +2749,7 @@ async function handleWatchlistUnsubscribe(request, env) {
       scope === "all" ? "Stop all email to this address?" : "Stop this watchlist?",
       scope === "all"
         ? "Press the button below and Building Seattle will not email this address again, for any permit or watchlist."
-        : `Press the button to stop new-permit alerts for ${label}.`,
+        : watchlistCopy(watchlist.entity_type, label).stop,
       200,
       renderAlertActionForm(`/watchlists/unsubscribe?token=${encodeURIComponent(token)}`, token, scope === "all" ? actions.reverse() : actions),
     );
@@ -2755,7 +2789,7 @@ async function handleWatchlistUnsubscribe(request, env) {
     "Watchlist stopped",
     scope === "all"
       ? "Building Seattle will not email this address again."
-      : `You will no longer receive new-permit alerts for ${label}.`,
+      : watchlistCopy(watchlist.entity_type, label).stopped,
   );
 }
 
@@ -2842,6 +2876,7 @@ export async function sendPendingWatchlistDigests(env) {
       SELECT id, email, entity_type, entity_value, entity_label, unsubscribe_token, last_notified_permit_id, baseline_permit_id
       FROM watchlists w
       WHERE w.status = 'active'
+        AND w.entity_type != 'new_businesses'
         AND w.confirmed_at IS NOT NULL
         AND w.unsubscribe_token IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM alert_email_suppressions x WHERE x.email = lower(w.email))
@@ -4425,6 +4460,7 @@ async function getStats(env) {
       last_ingest_at: stats.last_ingest_at,
       last_feed_status: stats.last_feed_status,
       last_license_check_at: stats.last_license_check_at,
+      last_business_import_at: stats.last_business_import_at,
       timestamp: new Date().toISOString(),
     }),
     {
@@ -4441,9 +4477,9 @@ async function getAdminStats(env) {
   // entity_graph rows (rebuild outcomes) are listed in the dashboard log but are not
   // permit ingests: counting them would inflate growth and shift "last run".
   const [lastRun, growth24h, neighborhoods, performance, counts] = await Promise.all([
-    env.DB.prepare("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license') ORDER BY start_time DESC LIMIT 1").first(),
+    env.DB.prepare("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license', 'business_licenses') ORDER BY start_time DESC LIMIT 1").first(),
     env.DB.prepare(
-      "SELECT SUM(records_added) as added FROM ingest_logs WHERE start_time > datetime('now', '-1 day') AND run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license')",
+      "SELECT SUM(records_added) as added FROM ingest_logs WHERE start_time > datetime('now', '-1 day') AND run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license', 'business_licenses')",
     ).first(),
     env.DB.prepare(
       `
@@ -4460,7 +4496,7 @@ async function getAdminStats(env) {
         AVG(strftime('%s', end_time) - strftime('%s', start_time)) as avg_duration,
         COUNT(CASE WHEN status = 'success' THEN 1 END) * 100.0 / COUNT(*) as success_rate
       FROM ingest_logs
-      WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license')
+      WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license', 'business_licenses')
     `,
     ).first(),
     env.DB.prepare(
@@ -6047,6 +6083,13 @@ function hubUrl(type, state, page) {
   return `/${type}${query ? `?${query}` : ""}`;
 }
 
+function hubFilterStyles() {
+  return `.hub-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0.8rem;align-items:end;background:var(--surface);border:1px solid var(--border);border-radius:1rem;padding:1rem;margin:1.25rem 0}
+      .hub-filters label{display:grid;gap:0.35rem;font-size:0.72rem;font-weight:750;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em}
+      .hub-filters select,.hub-filters input,.hub-filters button{width:100%;min-width:0;box-sizing:border-box;height:2.75rem;border:1px solid var(--steel);border-radius:.65rem;padding:0 .75rem;background:var(--bg);color:var(--text);font:inherit;font-size:1rem;text-transform:none;letter-spacing:normal}
+      .hub-filters input::placeholder{color:var(--text-muted);font-weight:400}.hub-filters input:not(:placeholder-shown),.hub-filters select{font-weight:500}.hub-filters .ent-link{display:inline-flex;align-items:center;height:2.75rem}.hub-filters button{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:750;cursor:pointer}`;
+}
+
 function renderEntityHubFilters(type, state) {
   const selected = (actual, expected) => actual === expected ? " selected" : "";
   const sortOptions = Object.keys(ENTITY_HUBS[type].sortOptions)
@@ -6145,10 +6188,7 @@ async function renderEntityHubPage(type, env, request) {
       ${hasNext ? `<a class="ent-link" rel="next" href="${escapeHtml(hubUrl(type, state, state.page + 1))}">Next &rarr;</a>` : "<span></span>"}
     </nav>`;
   const body = `<style>
-      .hub-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0.8rem;align-items:end;background:var(--surface);border:1px solid var(--border);border-radius:1rem;padding:1rem;margin:1.25rem 0}
-      .hub-filters label{display:grid;gap:0.35rem;font-size:0.72rem;font-weight:750;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em}
-      .hub-filters select,.hub-filters input,.hub-filters button{width:100%;min-width:0;box-sizing:border-box;height:2.75rem;border:1px solid var(--steel);border-radius:.65rem;padding:0 .75rem;background:var(--bg);color:var(--text);font:inherit;font-size:1rem;text-transform:none;letter-spacing:normal}
-      .hub-filters input::placeholder{color:var(--text-muted);font-weight:400}.hub-filters input:not(:placeholder-shown),.hub-filters select{font-weight:500}.hub-filters .ent-link{display:inline-flex;align-items:center;height:2.75rem}.hub-filters button{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:750;cursor:pointer}
+      ${hubFilterStyles()}
     </style>
     <nav aria-label="Breadcrumb" style="font-size:0.8125rem;margin-bottom:1.25rem;"><a class="ent-link" href="/">Home</a> / ${escapeHtml(config.title)}</nav>
     <header style="max-width:800px;margin-bottom:2rem;"><h1>${escapeHtml(config.title)}</h1><p style="font-size:1.08rem;color:var(--text-muted);line-height:1.7;">${escapeHtml(intro)}</p></header>
@@ -9585,6 +9625,26 @@ async function runLicenseRefresh(env) {
   }
 }
 
+// Daily business license import (new_businesses.js), then the weekly email. A
+// failed import still lets the email go out: it only reads rows already stored.
+async function runBusinessImport(env) {
+  const start_time = new Date();
+  const base = { run_type: "business_licenses", source: "seattle_open_data" };
+  try {
+    const result = await importNewBusinesses(env);
+    logInfo("business_import", result);
+    await logIngest(env, { ...base, status: "success", records_added: result.added, records_updated: result.closed + result.reopened, start_time, end_time: new Date() });
+  } catch (error) {
+    logError("business_import_failed", error);
+    await logIngest(env, { ...base, status: "error", error_message: formatErrorMessage(error), start_time, end_time: new Date() });
+  }
+  try {
+    logInfo("business_digests", await sendBusinessDigests(env, { from: ALERT_EMAIL_FROM, baseUrl: BASE_URL }));
+  } catch (error) {
+    logError("business_digests_failed", error);
+  }
+}
+
 // Scheduled base-feed ingest. Pure feed logic (queries, cursors, retries,
 // schema and mapping guards) lives in sdci_feed.js; status and neighborhood
 // mappings in sdci_mappings.js (data/sdci_mappings.json, shared with
@@ -11090,6 +11150,7 @@ function renderLlmsTxt() {
     `- ${BASE_URL}/neighborhoods — neighborhood stats (detail: /neighborhood/{slug})`,
     `- ${BASE_URL}/projects — clustered multi-permit projects (detail: /project/{slug})`,
     `- ${BASE_URL}/addresses — permit history by address (detail: /address/{slug})`,
+    `- ${BASE_URL}/new-businesses — newly licensed Seattle businesses by neighborhood and type`,
     "",
     "## Insights",
     `- ${BASE_URL}/insights — analysis hub`,
@@ -11490,6 +11551,11 @@ async function renderChildSitemapXml(path, env, request) {
     } catch (error) {
       logError("basis_reset_sitemap_availability_query_failed", error);
     }
+    try {
+      if (await hasBusinessRows(env)) staticPaths = [...staticPaths, "/new-businesses"];
+    } catch (error) {
+      logError("new_businesses_sitemap_availability_query_failed", error);
+    }
     const entries = staticPaths.map((staticPath) => ({
       loc: origin + staticPath,
       lastmod: permitStats.lastmod,
@@ -11768,6 +11834,7 @@ function renderPrivacyPage() {
     </section>
     <section class="bs-card">
       <h2>Permit records</h2>
+      <p>The new-business list comes from the City of Seattle's public business license table; sole proprietors are left out.</p>
       <p>Names and addresses on permit, property and contractor pages come from public Seattle SDCI records. To report an error or ask about a record, contact us; the official record is maintained by SDCI.</p>
     </section>
     <section class="bs-card">
@@ -11937,6 +12004,57 @@ function renderAboutPage() {
 // site sells nothing; bulk users are sent to the city's own feed.
 const CITY_FEED_PAGE = "https://data.seattle.gov/Permitting/Building-Permits/76t5-zqzr";
 
+// GET /new-businesses: newly licensed Seattle businesses (new_businesses.js).
+// Only the unfiltered first page is indexable, and only once it has rows.
+async function renderNewBusinessesPage(env, request) {
+  const { searchParams } = new URL(request.url);
+  const filter = parseBusinessFilter(searchParams.get("neighborhood"), searchParams.get("category"));
+  const page = Math.min(1000, Math.max(1, Number.parseInt(searchParams.get("page") || "1", 10) || 1));
+  let data;
+  try {
+    data = await getBusinessPage(env, filter, page);
+  } catch (error) {
+    logError("new_businesses_page_failed", error);
+    return renderTemporarilyUnavailable();
+  }
+  const canonical = `${BASE_URL}/new-businesses`;
+  const title = "New Businesses in Seattle: Latest Licenses | Building Seattle";
+  const description = "Companies that just got a City of Seattle business license, by neighborhood and type. Updated daily, with a free Monday email.";
+  const jsonLd = JSON.stringify({
+    "@context": "https://schema.org",
+    "@graph": [
+      { "@type": "CollectionPage", name: title, description, url: canonical, isBasedOn: BUSINESS_FEED_PAGE },
+      {
+        "@type": "BreadcrumbList",
+        itemListElement: [
+          { "@type": "ListItem", position: 1, name: "Home", item: `${BASE_URL}/` },
+          { "@type": "ListItem", position: 2, name: "New businesses", item: canonical },
+        ],
+      },
+    ],
+  }).replace(/</g, "\\u003c");
+  const turnstileSiteKey = turnstileEnabled(env) ? String(env.TURNSTILE_SITE_KEY || "") : "";
+  const signupCard = renderWatchlistCard({
+    entityType: "new_businesses",
+    entityValue: businessFilterValue(filter),
+    entityLabel: businessFilterLabel(filter),
+    turnstileSiteKey,
+  });
+  const breadcrumb = entBreadcrumb([{ label: "Home", href: "/" }, { label: "New businesses" }]);
+  const body = data.tracking_since
+    ? `<style>${hubFilterStyles()}</style>${breadcrumb}${renderBusinessPageBody({ filter, page, data, signupCard })}`
+    : `${breadcrumb}<div class="ent-hero"><h1>New businesses in Seattle</h1></div>
+      <section class="bs-card"><p style="margin:0;">The first import has not run yet. Check back tomorrow.</p></section>`;
+  const indexable = Boolean(data.tracking_since) && page === 1 && !filter.neighborhood && !filter.category;
+  return new Response(
+    renderEntityDoc({
+      title, description, canonical, jsonLd, noindex: !indexable, body, activeNav: "new-businesses",
+      includeWatchlistScript: Boolean(data.tracking_since), hasTurnstile: Boolean(turnstileSiteKey),
+    }),
+    { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": data.tracking_since ? "public, max-age=300" : "no-store" } },
+  );
+}
+
 function renderDataPage() {
   const canonical = `${BASE_URL}/data`;
   const since = formatCalendarDate(COVERAGE_FROM, { month: "long" });
@@ -11982,6 +12100,7 @@ function renderDataPage() {
         <li><strong>Permits:</strong> Seattle Department of Construction and Inspections, through Seattle Open Data, read daily.</li>
         <li><strong>Development sites:</strong> City of Seattle GIS.</li>
         <li><strong>Contractor licenses, insurance and bonds:</strong> Washington State Labor &amp; Industries. A license status is shown only when it was checked in the last few days, with the date.</li>
+        <li><strong><a class="ent-link" href="/new-businesses">New businesses</a>:</strong> the City of Seattle's active business license table, through Seattle Open Data, read daily.</li>
       </ul>
       <p>The <a class="ent-link" href="/methodology">methodology</a> explains matching, value counting and known limits.</p>
     </section>

@@ -54,6 +54,7 @@ DEFAULT_BASE_URL = "https://buildingseattle.com"
 DEFAULT_MAX_RECORD_AGE_DAYS = 4
 DEFAULT_MAX_INGEST_AGE_HOURS = 36
 MAX_LICENSE_CHECK_AGE_HOURS = 48
+MAX_BUSINESS_IMPORT_AGE_HOURS = 48
 USER_AGENT = "buildingseattle-freshness/1.0 (+https://buildingseattle.com)"
 
 
@@ -123,6 +124,17 @@ def evaluate(stats, now, max_record_age_days=DEFAULT_MAX_RECORD_AGE_DAYS,
             lines.append(f"FAIL WA L&I license check: {raw!r} (limit {MAX_LICENSE_CHECK_AGE_HOURS} hours; see ingest_logs run_type 'contractor_license')")
         else:
             lines.append(f"ok   WA L&I license check: {raw}")
+    # The import also fails when the city's table stops gaining accounts, so a
+    # frozen source shows up here too. Null means no run yet; "never" means runs
+    # so far have all failed.
+    if isinstance(stats, dict) and stats.get("last_business_import_at") is not None:
+        raw = stats["last_business_import_at"]
+        when = parse_timestamp(raw)
+        if when is None or now - when > dt.timedelta(hours=MAX_BUSINESS_IMPORT_AGE_HOURS):
+            ok = False
+            lines.append(f"FAIL business license import: {raw!r} (limit {MAX_BUSINESS_IMPORT_AGE_HOURS} hours; see ingest_logs run_type 'business_licenses')")
+        else:
+            lines.append(f"ok   business license import: {raw}")
     feed_status = stats.get("last_feed_status") if isinstance(stats, dict) else None
     if feed_status == "degraded":
         if allow_degraded:
