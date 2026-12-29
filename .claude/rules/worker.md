@@ -33,6 +33,7 @@ The backend lives in `worker.js` (about 12,000 lines). Pure/shared logic is spli
 | `GET /address/:slug` | Address / property entity page |
 | `GET /project/:slug` | Inferred project entity page |
 | `GET /neighborhood/:slug` | Neighborhood entity page |
+| `GET /new-businesses` | Newly licensed businesses (`new_businesses.js`; `?neighborhood=`, `?category=`, `?page=`) |
 | `GET /data` | Sources, coverage and free access (nothing is sold) |
 | `GET /sitemap.xml` | Sitemap index for all public page types |
 | `GET /sitemaps/:section[-:page].xml` | Category child sitemap; dynamic sections split at 45,000 URLs |

@@ -28,6 +28,7 @@ export const HTML_CACHE_QUERY_PARAMS = {
   "/addresses": ["page", "sort", "activity", "neighborhood", "min_value", "min_permits"],
   "/projects": ["page", "sort", "view", "min_value"],
   "/neighborhoods": ["page", "sort", "min_value"],
+  "/new-businesses": ["page", "neighborhood", "category"],
 };
 
 // Edge TTLs (seconds). Data changes once a day; the daily key rollover is the

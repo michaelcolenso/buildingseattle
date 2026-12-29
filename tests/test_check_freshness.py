@@ -164,3 +164,12 @@ def test_weekday_age_counts_only_monday_to_friday():
     sat = dt.datetime(2026, 12, 5, 12, tzinfo=dt.timezone.utc)
     sun = dt.datetime(2026, 12, 6, 12, tzinfo=dt.timezone.utc)
     assert freshness.weekday_age(sat, sun) == dt.timedelta(0)
+
+
+def test_business_import_is_watched_once_it_has_run():
+    stats = {"latest_record_date": "2026-11-26", "last_ingest_at": "2026-11-26 13:05:00"}
+    assert freshness.evaluate({**stats, "last_business_import_at": None}, NOW)[0]
+    assert freshness.evaluate({**stats, "last_business_import_at": "2026-11-26 19:10:40"}, NOW)[0]
+    for bad in ("never", "2026-11-20 19:10:40"):
+        ok, lines = freshness.evaluate({**stats, "last_business_import_at": bad}, NOW)
+        assert not ok and any("business license import" in line for line in lines)

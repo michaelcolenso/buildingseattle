@@ -311,7 +311,7 @@ function createEnv() {
               return contractors.find((contractor) => contractor.slug === params[0]) || null;
             }
 
-            if (sql.includes("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license') ORDER BY start_time DESC LIMIT 1")) {
+            if (sql.includes("SELECT * FROM ingest_logs WHERE run_type NOT IN ('entity_graph', 'development_sites', 'contractor_license', 'business_licenses') ORDER BY start_time DESC LIMIT 1")) {
               return ingestLogs[0] || null;
             }
 
