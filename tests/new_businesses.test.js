@@ -36,7 +36,16 @@ function fixture() {
   });
   const emails = [];
   const env = {
-    DB: { prepare: (sql) => wrap(sql), batch: async (list) => Promise.all(list.map((item) => item.all())) },
+    DB: {
+      prepare: (sql) => wrap(sql),
+      // One transaction per batch, like D1. `failBatch` counts down to a failure.
+      batch: async (list) => {
+        if (env.failBatch && (env.failBatch -= 1) === 0) throw new Error("D1_ERROR: batch failed");
+        const results = [];
+        for (const item of list) results.push(await item.all());
+        return results;
+      },
+    },
     EMAIL: { send: async (message) => { emails.push(message); } },
   };
   // `feed` is what the city lists; the $where bound is applied like Socrata would.
@@ -93,6 +102,29 @@ test("a later import adds only unseen accounts, including one slightly out of or
   f.source.feed.push(license(810010));
   assert.deepEqual(await f.run(MONDAY), { baseline: false, added: 0, closed: 0, reopened: 1 });
   assert.equal(f.rows().find((row) => row.location_number === 810010).first_seen_on, null);
+});
+
+test("a first import that fails part-way leaves nothing behind to be called new later", async () => {
+  for (const failBatch of [1, 2]) {
+    const f = fixture();
+    f.source.feed = Array.from({ length: 250 }, (_, i) => license(810000 + i));
+    f.env.failBatch = failBatch;
+    await f.run(MONDAY - DAY).catch(() => {});
+    f.env.failBatch = 0;
+    await f.run(MONDAY);
+    assert.equal(f.rows().length, 250);
+    assert.equal(f.rows().filter((row) => row.first_seen_on).length, 0);
+  }
+});
+
+test("an account that closes long after it was added is still marked closed", async () => {
+  const f = await seeded();
+  f.source.feed.push(license(810000 + LOCATION_OVERLAP * 3));
+  await f.run(MONDAY - DAY);
+  f.source.feed = f.source.feed.filter((row) => row.city_account_number !== account(810005));
+  assert.equal((await f.run(MONDAY)).closed, 1);
+  assert.equal(f.rows().find((row) => row.location_number === 810005).closed_on, "2027-01-04");
+  assert.equal((await f.run(MONDAY + DAY)).closed, 0);
 });
 
 test("a broken source writes nothing", async () => {

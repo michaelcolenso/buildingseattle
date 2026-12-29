@@ -31,6 +31,7 @@ const BASELINE_ROWS = 1000;
 // 2026-12-23 and 12-29 one new account arrived 341 numbers out of order.
 export const LOCATION_OVERLAP = 1500;
 const FEED_LIMIT = 5000;
+const ACTIVE_LIMIT = 50000;
 const ADDRESSES_PER_QUERY = 40;
 const FETCH_ATTEMPTS = 3;
 // The feed adds about 80 kept accounts a week, so ten days without one means
@@ -131,6 +132,11 @@ async function locateAddresses(addresses, options) {
   };
 }
 
+const INSERT_COLUMNS = [
+  "account_number", "location_number", "legal_name", "trade_name", "ownership_type", "naics_code", "naics_description",
+  "category", "start_date", "street_address", "zip", "phone", "neighborhood", "first_seen_on",
+];
+
 function isoDay(value) {
   const match = String(value || "").match(/^(\d{4})(\d{2})(\d{2})$/);
   return match ? `${match[1]}-${match[2]}-${match[3]}` : null;
@@ -139,8 +145,9 @@ function isoDay(value) {
 const text = (value) => String(value ?? "").replace(/\s+/g, " ").trim() || null;
 
 /**
- * Bring business_licenses up to date. Every read finishes before the first
- * write, so a failed run changes nothing and the next one starts over.
+ * Bring business_licenses up to date. Every read finishes before the one
+ * transaction that writes, so a failed run changes nothing and the next one
+ * starts over (a half-written baseline would make the rest look new).
  */
 export async function importNewBusinesses(env, {
   fetchImpl = fetch,
@@ -153,16 +160,19 @@ export async function importNewBusinesses(env, {
   };
   const today = new Date(now).toISOString().slice(0, 10);
   const stored = await env.DB.prepare(
-    "SELECT MAX(location_number) AS highest, MAX(created_at) AS newest FROM business_licenses",
+    "SELECT MIN(location_number) AS lowest, MAX(location_number) AS highest, MAX(created_at) AS newest FROM business_licenses",
   ).first();
   const baseline = !stored?.highest;
   const floor = baseline ? 0 : Number(stored.highest) - LOCATION_OVERLAP;
 
+  const above = (location) => `${FEED_FILTER} AND ${LOCATION_SQL} > '${String(location).padStart(7, "0")}'`;
+  const feedOptions = { ...options, headers: env.SOCRATA_APP_TOKEN ? { "X-App-Token": env.SOCRATA_APP_TOKEN } : {} };
+
   const feed = await fetchJson(FEED_URL, {
-    $where: baseline ? FEED_FILTER : `${FEED_FILTER} AND ${LOCATION_SQL} > '${String(floor).padStart(7, "0")}'`,
+    $where: baseline ? FEED_FILTER : above(floor),
     $order: `${LOCATION_SQL} DESC`,
     $limit: String(baseline ? BASELINE_ROWS : FEED_LIMIT),
-  }, { ...options, headers: env.SOCRATA_APP_TOKEN ? { "X-App-Token": env.SOCRATA_APP_TOKEN } : {} });
+  }, feedOptions);
   if (!Array.isArray(feed)) throw new Error("Seattle business license feed did not return a list");
   if (feed.length >= FEED_LIMIT) throw new Error(`Seattle business license feed returned ${feed.length} rows; numbering may have changed`);
   const listed = new Map();
@@ -173,13 +183,25 @@ export async function importNewBusinesses(env, {
     throw new Error(`Seattle business license feed: ${listed.size} of ${feed.length} rows usable; nothing written`);
   }
 
-  const { results: known } = await env.DB.prepare(
-    "SELECT account_number, closed_on FROM business_licenses WHERE location_number > ?",
-  ).bind(floor).all();
+  // Every stored account is checked for closure, however long ago it was added.
+  const active = new Set(listed.keys());
+  if (!baseline) {
+    const accounts = await fetchJson(FEED_URL, {
+      $select: "city_account_number",
+      $where: above(Number(stored.lowest) - 1),
+      $limit: String(ACTIVE_LIMIT),
+    }, feedOptions);
+    if (!Array.isArray(accounts) || accounts.length >= ACTIVE_LIMIT) {
+      throw new Error("Seattle business license feed did not return a complete account list");
+    }
+    for (const row of accounts) active.add(row.city_account_number);
+  }
+
+  const { results: known } = await env.DB.prepare("SELECT account_number, closed_on FROM business_licenses").all();
   const knownAccounts = new Set(known.map((row) => row.account_number));
   const open = known.filter((row) => !row.closed_on);
-  const closed = open.filter((row) => !listed.has(row.account_number));
-  const reopened = known.filter((row) => row.closed_on && listed.has(row.account_number));
+  const closed = open.filter((row) => !active.has(row.account_number));
+  const reopened = known.filter((row) => row.closed_on && active.has(row.account_number));
   if (closed.length > Math.max(20, open.length * 0.2)) {
     throw new Error(`Seattle business license feed dropped ${closed.length} of ${open.length} accounts; nothing written`);
   }
@@ -193,34 +215,34 @@ export async function importNewBusinesses(env, {
   }
   const neighborhoodOf = await locateAddresses(added.map((row) => row.street_address), options);
 
-  const statements = [
-    ...added.map((row) =>
-      env.DB.prepare(`INSERT OR IGNORE INTO business_licenses (
-          account_number, location_number, legal_name, trade_name, ownership_type, naics_code, naics_description,
-          category, start_date, street_address, zip, phone, neighborhood, first_seen_on
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        row.city_account_number,
-        locationNumber(row.city_account_number),
-        text(row.business_legal_name),
-        text(row.trade_name),
-        text(row.ownership_type),
-        text(row.naics_code),
-        text(row.naics_description),
-        businessCategory(row.naics_code),
-        isoDay(row.license_start_date),
-        text(row.street_address),
-        text(row.zip)?.slice(0, 5) || null,
-        text(row.business_phone),
-        neighborhoodOf(row.street_address),
-        baseline ? null : today,
-      ),
-    ),
-    ...closed.map((row) =>
-      env.DB.prepare("UPDATE business_licenses SET closed_on = ? WHERE account_number = ?").bind(today, row.account_number)),
-    ...reopened.map((row) =>
-      env.DB.prepare("UPDATE business_licenses SET closed_on = NULL WHERE account_number = ?").bind(row.account_number)),
-  ];
-  for (let i = 0; i < statements.length; i += 100) await env.DB.batch(statements.slice(i, i + 100));
+  const rows = added.map((row) => ({
+    account_number: row.city_account_number,
+    location_number: locationNumber(row.city_account_number),
+    legal_name: text(row.business_legal_name),
+    trade_name: text(row.trade_name),
+    ownership_type: text(row.ownership_type),
+    naics_code: text(row.naics_code),
+    naics_description: text(row.naics_description),
+    category: businessCategory(row.naics_code),
+    start_date: isoDay(row.license_start_date),
+    street_address: text(row.street_address),
+    zip: text(row.zip)?.slice(0, 5) || null,
+    phone: text(row.business_phone),
+    neighborhood: neighborhoodOf(row.street_address),
+    first_seen_on: baseline ? null : today,
+  }));
+  const accountList = (items) => JSON.stringify(items.map((row) => row.account_number));
+  // JSON parameters keep this to three statements in one transaction, whatever
+  // the row count.
+  await env.DB.batch([
+    env.DB.prepare(`INSERT OR IGNORE INTO business_licenses (${INSERT_COLUMNS.join(", ")})
+      SELECT ${INSERT_COLUMNS.map((column) => `json_extract(value, '$.${column}')`).join(", ")}
+      FROM json_each(?) ORDER BY key`).bind(JSON.stringify(rows)),
+    env.DB.prepare("UPDATE business_licenses SET closed_on = ? WHERE account_number IN (SELECT value FROM json_each(?))")
+      .bind(today, accountList(closed)),
+    env.DB.prepare("UPDATE business_licenses SET closed_on = NULL WHERE account_number IN (SELECT value FROM json_each(?))")
+      .bind(accountList(reopened)),
+  ]);
   return { baseline, added: added.length, closed: closed.length, reopened: reopened.length };
 }
 
